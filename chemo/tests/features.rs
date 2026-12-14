@@ -475,3 +475,56 @@ fn multi_response_opls() {
     let b = Opls::fit(&x, &y1, &OplsOptions { n_ortho: Some(1), ..Default::default() }).unwrap();
     assert_eq!(a.scores.as_slice(), b.scores.as_slice());
 }
+
+#[test]
+fn jackknife_intervals() {
+    use chemo::jackknife::Centre;
+    let (x, y) = latent(42, 12, 3, 0.3, 0.0, 91);
+    let ym = Mat::from_column(&y);
+    // Single-y OPLS with k orthogonal components predicts like PLS with
+    // k + 1, in every segment, so the coefficient jack-knives agree.
+    let o = Opls::fit(&x, &y, &OplsOptions { n_ortho: Some(1), ..Default::default() }).unwrap();
+    let p = Pls::fit(&x, &ym, &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
+    let (jo, jp) = (o.coefficient_jackknife(Centre::Full).unwrap(), p.coefficient_jackknife(Centre::Full).unwrap());
+    assert!(max_abs_diff(jo.estimate.as_slice(), jp.estimate.as_slice()) < 1e-9);
+    assert!(max_abs_diff(jo.se.as_slice(), jp.se.as_slice()) < 1e-9);
+    assert_eq!(jo.segments, 7);
+    // Interval: estimate +- t(0.975, 6) se.
+    let (lo, hi) = jp.interval(0.05);
+    let t = chemo::stats::t_quantile(0.975, 6.0);
+    for j in 0..12 {
+        let (e, s) = (jp.estimate.get(j, 0), jp.se.get(j, 0));
+        assert!((lo.get(j, 0) - (e - t * s)).abs() < 1e-12 && (hi.get(j, 0) - (e + t * s)).abs() < 1e-12);
+        let excl = jp.excludes_zero(0.05).get(j, 0) == 1.0;
+        assert_eq!(excl, lo.get(j, 0) > 0.0 || hi.get(j, 0) < 0.0);
+    }
+    // Strong predictors have intervals excluding zero.
+    assert!(jp.excludes_zero(0.05).as_slice().iter().sum::<f64>() >= 3.0);
+    // Coefficients for unscaled data.
+    let jo = p.coefficient_jackknife_original(Centre::Full).unwrap();
+    let (_, b) = p.coefficients_original();
+    assert!(max_abs_diff(jo.estimate.as_slice(), b.as_slice()) < 1e-12);
+    // Loadings and VIP: finite, non-negative standard errors.
+    for j in [
+        p.loading_jackknife(Centre::Full).unwrap(),
+        p.vip_jackknife(Centre::Mean).unwrap(),
+        o.loading_jackknife(Centre::Full).unwrap(),
+        o.vip_jackknife(Centre::Full).unwrap(),
+    ] {
+        assert!(j.se.as_slice().iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+    // Segment loadings are sign-aligned with the full model. The first
+    // component is stable; the second (y depends on one factor only) fits
+    // noise and may vary a lot, which the jack-knife reports.
+    for l in &p.segment_models.as_ref().unwrap().loadings {
+        for a in 0..2 {
+            assert!(l.col(a).iter().zip(p.loadings.col(a)).map(|(u, v)| u * v).sum::<f64>() > 0.0);
+        }
+    }
+    let lj = p.loading_jackknife(Centre::Full).unwrap();
+    let top = p.loadings.col(0).iter().fold(0.0f64, |a, b| a.max(b.abs()));
+    assert!(lj.se.col(0).iter().all(|s| *s < 0.25 * top), "first-component loadings unstable");
+    // Without cross-validation there is no jack-knife.
+    let nc = Pls::fit(&x, &ym, &PlsOptions { n_components: Some(2), folds: None, ..Default::default() }).unwrap();
+    assert!(nc.coefficient_jackknife(Centre::Full).is_err());
+}

@@ -13,6 +13,7 @@ use rayon::prelude::*;
 
 use crate::cv::Folds;
 use crate::diagnostics::{LatentModel, Residuals};
+use crate::jackknife::{align_signs, SegmentModels};
 use crate::kernel::{Data, Kernel};
 use crate::linalg::sym_eigen;
 use crate::mat::{dot, normalize, Mat, MissingScores};
@@ -100,6 +101,9 @@ pub struct Opls {
     /// Cross-validated predictions of Y (`n x m`, original units); `None`
     /// without cross-validation.
     pub cv_predictions: Option<Mat>,
+    /// Parameters of the models refitted without each cross-validation
+    /// segment, for jack-knife intervals; `None` without cross-validation.
+    pub segment_models: Option<SegmentModels>,
     /// Variable importance for the predictive components (VIP4,p of
     /// Galindo-Prieto, Eriksson and Trygg 2014).
     pub vip_pred: Vec<f64>,
@@ -238,6 +242,90 @@ fn fitted_scaled(comps: &[Component], n: usize, m: usize) -> Mat {
     yp
 }
 
+/// The matrices of a fitted core.
+struct Parts {
+    scores: Mat,
+    loadings: Mat,
+    weights: Mat,
+    y_weights: Mat,
+    y_scores: Mat,
+    ortho_scores: Mat,
+    ortho_loadings: Mat,
+    ortho_weights: Mat,
+    vip_pred: Vec<f64>,
+    vip_ortho: Vec<f64>,
+}
+
+impl Parts {
+    fn new<K: Kernel>(core: &Core<K>) -> Parts {
+        let comps = core.stages.last().expect("final stage");
+        let n = comps.first().map_or(0, |c| c.t.len());
+        let p = comps.first().map_or(0, |c| c.w.len());
+        let m = comps.first().map_or(0, |c| c.c.len());
+        let mut parts = Parts {
+            scores: Mat::empty(n),
+            loadings: Mat::empty(p),
+            weights: Mat::empty(p),
+            y_weights: Mat::empty(m),
+            y_scores: Mat::empty(n),
+            ortho_scores: Mat::empty(n),
+            ortho_loadings: Mat::empty(p),
+            ortho_weights: Mat::empty(p),
+            vip_pred: vec![],
+            vip_ortho: vec![],
+        };
+        for (wo, to, po) in &core.ortho {
+            parts.ortho_weights.push_col(wo);
+            parts.ortho_scores.push_col(to);
+            parts.ortho_loadings.push_col(po);
+        }
+        let mut ssy_pred = vec![];
+        for c in comps {
+            parts.scores.push_col(&c.t);
+            parts.loadings.push_col(&c.p);
+            parts.weights.push_col(&c.w);
+            parts.y_weights.push_col(&c.c);
+            parts.y_scores.push_col(&c.u);
+            ssy_pred.push(dot(&c.t, &c.t) * dot(&c.c, &c.c));
+        }
+        let (vp, vo) = vip4(&parts.loadings, &core.r2x_pred_ss, &ssy_pred, &parts.ortho_loadings, &core.r2x_ortho_ss);
+        parts.vip_pred = vp;
+        parts.vip_ortho = vo;
+        parts
+    }
+
+    /// Coefficients for scaled data, `B = R_pred C'`.
+    fn coefficients(&self) -> Mat {
+        let r = projection_weights(&self.weights, &self.loadings, &self.ortho_weights, &self.ortho_loadings);
+        let mut rp = Mat::empty(r.nrows());
+        for a in 0..self.loadings.ncols() {
+            rp.push_col(r.col(a));
+        }
+        rp.matmul(&self.y_weights.transpose())
+    }
+}
+
+/// Weights `R` with `[T T_o] = X_s R`: `t_ok = X M_{k-1} w_ok` and
+/// `T = X M_K W*`, with `M_k = (I - w_o1 p_o1') ... (I - w_ok p_ok')`.
+fn projection_weights(w: &Mat, p: &Mat, wo: &Mat, po: &Mat) -> Mat {
+    let apply_m = |mut v: Vec<f64>, k: usize| {
+        for i in (0..k).rev() {
+            let c = dot(po.col(i), &v);
+            v.iter_mut().zip(wo.col(i)).for_each(|(a, w)| *a -= c * w);
+        }
+        v
+    };
+    let ws = pls::w_star(w, p);
+    let mut r = Mat::empty(w.nrows());
+    for a in 0..w.ncols() {
+        r.push_col(&apply_m(ws.col(a).to_vec(), wo.ncols()));
+    }
+    for k in 0..wo.ncols() {
+        r.push_col(&apply_m(wo.col(k).to_vec(), k));
+    }
+    r
+}
+
 impl Opls {
     /// Fit OPLS of a single response `y` on `x` (unscaled; dense with
     /// optional missing values, sparse, or on a GPU).
@@ -295,54 +383,36 @@ impl Opls {
         let comps = core.stages.last().expect("final stage");
         let fit = fitted_scaled(comps, n, m);
 
-        let (q2_by_ortho, cv_predictions) = match &opts.folds {
+        let parts = Parts::new(&core);
+        let (q2_by_ortho, cv_predictions, segment_models) = match &opts.folds {
             Some(f) => {
-                let (press, pred) = cv_press(&k0, &ys, n_pred, n_ortho, f, opts)?;
-                (press.iter().map(|pr| 1.0 - pr / ss_y).collect(), Some(y_scaler.inverse_transform(&pred)?))
+                let (press, pred, mut seg) = cv_press(&k0, &ys, n_pred, n_ortho, f, opts, true)?;
+                seg.loadings.iter_mut().for_each(|l| align_signs(l, &parts.loadings));
+                (press.iter().map(|pr| 1.0 - pr / ss_y).collect(), Some(y_scaler.inverse_transform(&pred)?), Some(seg))
             }
-            None => (vec![], None),
+            None => (vec![], None, None),
         };
-
-        let mut ortho_scores = Mat::empty(n);
-        let mut ortho_loadings = Mat::empty(p);
-        let mut ortho_weights = Mat::empty(p);
-        for (wo, to, po) in &core.ortho {
-            ortho_weights.push_col(wo);
-            ortho_scores.push_col(to);
-            ortho_loadings.push_col(po);
-        }
-        let (mut scores, mut loadings, mut weights, mut y_weights, mut y_scores) =
-            (Mat::empty(n), Mat::empty(p), Mat::empty(p), Mat::empty(m), Mat::empty(n));
-        let mut ssy_pred = vec![];
-        for c in comps {
-            scores.push_col(&c.t);
-            loadings.push_col(&c.p);
-            weights.push_col(&c.w);
-            y_weights.push_col(&c.c);
-            y_scores.push_col(&c.u);
-            ssy_pred.push(dot(&c.t, &c.t) * dot(&c.c, &c.c));
-        }
-        let (vip_pred, vip_ortho) = vip4(&loadings, &core.r2x_pred_ss, &ssy_pred, &ortho_loadings, &core.r2x_ortho_ss);
         Ok(Opls {
             residuals: Residuals::from_kernels(&k0, &core.e),
-            vip_pred,
-            vip_ortho,
+            vip_pred: parts.vip_pred,
+            vip_ortho: parts.vip_ortho,
             x_scaler,
             y_scaler,
-            scores,
-            loadings,
-            weights,
-            y_weights,
-            y_scores,
-            ortho_scores,
-            ortho_loadings,
-            ortho_weights,
+            scores: parts.scores,
+            loadings: parts.loadings,
+            weights: parts.weights,
+            y_weights: parts.y_weights,
+            y_scores: parts.y_scores,
+            ortho_scores: parts.ortho_scores,
+            ortho_loadings: parts.ortho_loadings,
+            ortho_weights: parts.ortho_weights,
             r2x_pred: core.r2x_pred_ss.iter().map(|s| s / ss_x).collect(),
             r2x_ortho: core.r2x_ortho_ss.iter().map(|s| s / ss_x).collect(),
             r2y: 1.0 - sub_ss(&ys, &fit) / ss_y,
             q2: q2_by_ortho.last().copied(),
             q2_by_ortho,
             cv_predictions,
+            segment_models,
             classes: None,
             missing: opts.missing,
         })
@@ -436,16 +506,20 @@ impl Opls {
         )
     }
 
-    /// Regression coefficients for unscaled data, `y_k = b0_k + x'b_k`.
-    pub fn coefficients_original(&self) -> (Vec<f64>, Mat) {
-        // Y_s = T C' = X_s R_pred C', with R_pred the projection weights of T.
+    /// Regression coefficients for scaled data, `Y_s = X_s B` (`p x m`):
+    /// `B = R_pred C'`, with `R_pred` the projection weights of `T`.
+    pub fn scaled_coefficients(&self) -> Mat {
         let r = self.projection_weights();
         let mut rp = Mat::empty(r.nrows());
         for a in 0..self.n_pred() {
             rp.push_col(r.col(a));
         }
-        let b = rp.matmul(&self.y_weights.transpose());
-        pls::original_coefficients(&b, &self.x_scaler, &self.y_scaler)
+        rp.matmul(&self.y_weights.transpose())
+    }
+
+    /// Regression coefficients for unscaled data, `y_k = b0_k + x'b_k`.
+    pub fn coefficients_original(&self) -> (Vec<f64>, Mat) {
+        pls::original_coefficients(&self.scaled_coefficients(), &self.x_scaler, &self.y_scaler)
     }
 
     /// Predicted class (OPLS-DA only): with two classes, the second when the
@@ -496,24 +570,7 @@ impl LatentModel for Opls {
         s
     }
     fn projection_weights(&self) -> Mat {
-        // t_ok = X M_{k-1} w_ok and T = X M_K W* with
-        // M_k = (I - w_o1 p_o1') ... (I - w_ok p_ok').
-        let apply_m = |mut v: Vec<f64>, k: usize| {
-            for i in (0..k).rev() {
-                let c = dot(self.ortho_loadings.col(i), &v);
-                v.iter_mut().zip(self.ortho_weights.col(i)).for_each(|(a, w)| *a -= c * w);
-            }
-            v
-        };
-        let ws = pls::w_star(&self.weights, &self.loadings);
-        let mut r = Mat::empty(self.weights.nrows());
-        for a in 0..self.n_pred() {
-            r.push_col(&apply_m(ws.col(a).to_vec(), self.n_ortho()));
-        }
-        for k in 0..self.n_ortho() {
-            r.push_col(&apply_m(self.ortho_weights.col(k).to_vec(), k));
-        }
-        r
+        projection_weights(&self.weights, &self.loadings, &self.ortho_weights, &self.ortho_loadings)
     }
     fn residuals(&self) -> &Residuals {
         &self.residuals
@@ -580,7 +637,7 @@ fn auto_ortho<K: Kernel>(
     let core = opls_core(k0, ys, n_pred, max_ortho, opts.tol, opts.max_iter);
     let r2y: Vec<f64> =
         core.stages.iter().map(|c| 1.0 - sub_ss(ys, &fitted_scaled(c, ys.nrows(), ys.ncols())) / ss_y).collect();
-    let (press, _) = cv_press(k0, ys, n_pred, max_ortho, folds, opts)?;
+    let (press, _, _) = cv_press(k0, ys, n_pred, max_ortho, folds, opts, false)?;
     let q2: Vec<f64> = press.iter().map(|pr| 1.0 - pr / ss_y).collect();
     // The predictive components: the PLS rule.
     let q2_limit = if ys.nrows() > 100 { 0.0 } else { 0.05 };
@@ -597,7 +654,8 @@ fn auto_ortho<K: Kernel>(
 /// Cross-validated PRESS (scaled Y, pooled) of the OPLS models with
 /// `0..=n_ortho` orthogonal components, and the held-out predictions (scaled)
 /// of the full model. Each segment's model is refitted on the other rows of
-/// the already-scaled data.
+/// the already-scaled data. With `keep`, also the segment models'
+/// coefficients, loadings and predictive VIP.
 pub(crate) fn cv_press<K: Kernel>(
     k0: &K,
     ys: &Mat,
@@ -605,10 +663,12 @@ pub(crate) fn cv_press<K: Kernel>(
     n_ortho: usize,
     folds: &Folds,
     opts: &OplsOptions,
-) -> Result<(Vec<f64>, Mat)> {
+    keep: bool,
+) -> Result<(Vec<f64>, Mat, SegmentModels)> {
     let splits = folds.splits(k0.nrows())?;
     let m = ys.ncols();
-    let parts: Vec<(Vec<f64>, Vec<usize>, Mat)> = splits
+    type Fold = (Vec<f64>, Vec<usize>, Mat, Option<(Mat, Mat, Vec<f64>)>);
+    let parts: Vec<Fold> = splits
         .par_iter()
         .map(|(train, test)| {
             let core =
@@ -626,12 +686,22 @@ pub(crate) fn cv_press<K: Kernel>(
                 last = predict_comps(&e, comps, m);
                 press[k] = sub_ss(&ytest, &last);
             }
-            (press, test.clone(), last)
+            let params = keep.then(|| {
+                let pt = Parts::new(&core);
+                (pt.coefficients(), pt.loadings, pt.vip_pred)
+            });
+            (press, test.clone(), last, params)
         })
         .collect();
     let mut press = vec![0.0; n_ortho + 1];
     let mut pred = Mat::zeros(ys.nrows(), m);
-    for (pr, test, last) in parts {
+    let mut seg = SegmentModels::default();
+    for (pr, test, last, params) in parts {
+        if let Some((b, l, v)) = params {
+            seg.coefficients.push(b);
+            seg.loadings.push(l);
+            seg.vip.push(v);
+        }
         press.iter_mut().zip(&pr).for_each(|(a, b)| *a += b);
         for k in 0..m {
             for (r, &i) in test.iter().enumerate() {
@@ -639,5 +709,5 @@ pub(crate) fn cv_press<K: Kernel>(
             }
         }
     }
-    Ok((press, pred))
+    Ok((press, pred, seg))
 }

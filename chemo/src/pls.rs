@@ -4,6 +4,7 @@ use rayon::prelude::*;
 
 use crate::cv::Folds;
 use crate::diagnostics::{LatentModel, Residuals};
+use crate::jackknife::{align_signs, SegmentModels};
 use crate::kernel::{Data, Kernel};
 use crate::mat::{dot, normalize, solve, Mat, MissingScores};
 use crate::preprocess::{ColumnScaler, Scaling};
@@ -75,6 +76,9 @@ pub struct Pls {
     /// without each segment, with all components; `None` without
     /// cross-validation.
     pub cv_predictions: Option<Mat>,
+    /// Parameters of the models refitted without each cross-validation
+    /// segment, for jack-knife intervals; `None` without cross-validation.
+    pub segment_models: Option<SegmentModels>,
     /// Variable importance in projection, one per X variable.
     pub vip: Vec<f64>,
     pub iterations: Vec<usize>,
@@ -241,16 +245,20 @@ impl Pls {
             return Err(ChemoError::NoSignificantComponent);
         }
         let a = core.comps.len();
-        let cv_predictions = match &splits {
+        let (cv_predictions, segment_models) = match &splits {
             Some(s) => {
-                let yp = cv_predict(&k0, &ys, s, a, opts);
-                Some(y_scaler.inverse_transform(&yp)?)
+                let (yp, seg) = cv_predict(&k0, &ys, s, a, opts);
+                (Some(y_scaler.inverse_transform(&yp)?), Some(seg))
             }
-            None => None,
+            None => (None, None),
         };
         let residuals = Residuals::from_kernels(&k0, &core.e);
         let mut m = Self::assemble(x_scaler, y_scaler, core.comps, core.r2x, core.r2y, core.q2, residuals);
         m.cv_predictions = cv_predictions;
+        m.segment_models = segment_models.map(|mut s| {
+            s.loadings.iter_mut().for_each(|l| align_signs(l, &m.loadings));
+            s
+        });
         m.missing = opts.missing;
         Ok(m)
     }
@@ -324,6 +332,7 @@ impl Pls {
             q2_cum: q2_cumulative(&q2),
             q2,
             cv_predictions: None,
+            segment_models: None,
             vip,
             iterations,
             classes: None,
@@ -456,26 +465,52 @@ pub(crate) fn original_coefficients(b: &Mat, xs: &ColumnScaler, ys: &ColumnScale
     (b0, bo)
 }
 
+/// Coefficients (scaled data), loadings and VIP of a set of components.
+fn component_params(comps: &[Component], r2y: &[f64]) -> (Mat, Mat, Vec<f64>) {
+    let p = comps[0].w.len();
+    let m = comps[0].c.len();
+    let (mut w, mut l, mut c) = (Mat::empty(p), Mat::empty(p), Mat::empty(m));
+    for comp in comps {
+        w.push_col(&comp.w);
+        l.push_col(&comp.p);
+        c.push_col(&comp.c);
+    }
+    (w_star(&w, &l).matmul(&c.transpose()), l, vip_pls(&w, r2y))
+}
+
 /// Cross-validated predictions (scaled units) from models with `a`
-/// components refitted without each segment on the globally scaled data.
-fn cv_predict<K: Kernel>(k0: &K, ys: &Mat, splits: &[(Vec<usize>, Vec<usize>)], a: usize, opts: &PlsOptions) -> Mat {
-    let parts: Vec<(Vec<usize>, Mat)> = splits
+/// components refitted without each segment on the globally scaled data,
+/// and the parameters of those models.
+fn cv_predict<K: Kernel>(
+    k0: &K,
+    ys: &Mat,
+    splits: &[(Vec<usize>, Vec<usize>)],
+    a: usize,
+    opts: &PlsOptions,
+) -> (Mat, SegmentModels) {
+    type Fold = (Vec<usize>, Mat, (Mat, Mat, Vec<f64>));
+    let parts: Vec<Fold> = splits
         .par_iter()
         .map(|(train, test)| {
             let core =
                 fit_core(&k0.select_rows(train), &ys.select_rows(train), a, false, None, opts.tol, opts.max_iter);
-            (test.clone(), predict_scaled(k0.select_rows(test), &core.comps, ys.ncols()))
+            let params = component_params(&core.comps, &core.r2y);
+            (test.clone(), predict_scaled(k0.select_rows(test), &core.comps, ys.ncols()), params)
         })
         .collect();
     let mut out = Mat::zeros(ys.nrows(), ys.ncols());
-    for (test, yp) in parts {
+    let mut seg = SegmentModels::default();
+    for (test, yp, (b, l, v)) in parts {
+        seg.coefficients.push(b);
+        seg.loadings.push(l);
+        seg.vip.push(v);
         for k in 0..ys.ncols() {
             for (r, &i) in test.iter().enumerate() {
                 out.set(i, k, yp.get(r, k));
             }
         }
     }
-    out
+    (out, seg)
 }
 
 pub(crate) fn classify(yp: &Mat, classes: &[String]) -> Vec<String> {

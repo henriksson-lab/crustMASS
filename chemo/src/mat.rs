@@ -76,6 +76,10 @@ impl Mat {
         &self.data
     }
 
+    pub fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.data
+    }
+
     #[inline]
     pub fn get(&self, i: usize, j: usize) -> f64 {
         self.data[j * self.nrows + i]

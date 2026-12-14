@@ -22,6 +22,7 @@ so it can be split out later. See ROADMAP.md, workstream D.
 | `multiblock` | MB-PCA and MB-PLS (concatenated block-scaled blocks; super weights, block weights, block scores, block importance), hierarchical models (base PCA/PLS per block, top PCA/PLS on their scores). |
 | `batch` | Batch evolution models (Wold 1998): observation-level PLS against maturity, per-batch score/DModX trajectories on a common maturity grid, control bands, monitoring of new batches, batch-level models on unfolded trajectories. |
 | `diagnostics` | `LatentModel` (implemented by PCA, PLS and OPLS): Hotelling T2 and its F-based limit and ellipse, DModX (normalised, with SIMCA's correction factor) and its limit, R2 per variable, score/T2/residual contributions, projection of new rows. |
+| `jackknife` | Jack-knife standard errors and t-intervals (`G - 1` degrees of freedom) for coefficients (scaled or original units), loadings and VIP of PLS and OPLS, from the models refitted without each CV segment (kept during the fit); centred on the full model (Martens and Martens 2000, default) or the segment mean (Tukey). |
 | `validation` | Permutation tests for R2Y and Q2 (p-values, SIMCA intercepts), CV-ANOVA, confusion matrices. |
 | `stats` | F, t, chi-squared and normal distributions and quantiles, incomplete beta/gamma, a seeded xoshiro256** generator. |
 | `linalg` | Small dense helpers: Jacobi eigen-decomposition, SVD, Gram-Schmidt, symmetric inverse. |
@@ -139,6 +140,12 @@ Where we deliberately differ from ropls:
   predictions to 1e-6 relative. OmicsPLS takes `n + max(nx, ny)` singular
   vectors and removes orthogonal components as blocks; we do the same in the
   default simultaneous algorithm.
+- Jack-knife against R pls (`plsr` with `jackknife = TRUE` on globally
+  scaled sacurine data, `center = FALSE`, seven interleaved segments): every
+  segment model's coefficients to 1e-8 and `var.jack` (both centres) to 1e-7,
+  for one and two responses. For OPLS with one response the jack-knife
+  equals that of PLS with one more component (tested), since the
+  predictions agree in every segment.
 - MB-PLS against multiblock `mbpls`: super scores, block weights, block
   scores (multiblock reports scores of undeflated blocks; we keep both
   conventions) to 1e-6.
@@ -153,6 +160,7 @@ Where we deliberately differ from ropls:
 - O2PLS: Trygg and Wold 2003; el Bouhaddani et al. 2018 (OmicsPLS).
 - Multiblock: Westerhuis, Kourti and MacGregor 1998.
 - Batch evolution: Wold et al. 1998.
+- Jack-knife: Efron and Gong 1983; Martens and Martens 2000.
 - CV-ANOVA: Eriksson, Trygg and Wold 2008. Permutation p-values: Phipson and
   Smyth 2010.
 - VST: Anders and Huber 2010; Love, Huber and Anders 2014 (DESeq2).

@@ -7,7 +7,7 @@
 //!   models ([`batch`]), all with cross-validation.
 //! - Diagnostics ([`diagnostics`]): Hotelling T2 with its ellipse, DModX,
 //!   contributions, S-plot, VIP; validation ([`validation`]): permutation
-//!   tests and CV-ANOVA.
+//!   tests and CV-ANOVA; jack-knife intervals ([`jackknife`]).
 //! - Backends: dense [`Mat`] (missing values allowed), sparse [`CsrMat`], and
 //!   with the `cuda` feature `gpu::GpuMat`; models are generic over [`Data`].
 //!
@@ -27,6 +27,7 @@ pub mod diagnostics;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod io;
+pub mod jackknife;
 pub mod kernel;
 pub mod linalg;
 pub mod mat;

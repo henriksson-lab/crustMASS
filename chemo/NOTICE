@@ -13,6 +13,8 @@ The algorithms follow published descriptions; no third-party code is copied:
     Bioinformatics 2018.
   - Multiblock PCA/PLS: Westerhuis, Kourti and MacGregor, J. Chemometrics 1998.
   - Batch evolution models: Wold et al., Chemom. Intell. Lab. Syst. 1998.
+  - Jack-knife intervals: Efron and Gong, Am. Stat. 1983; Martens and Martens,
+    Food Qual. Prefer. 2000.
   - CV-ANOVA: Eriksson, Trygg and Wold, J. Chemometrics 2008. Permutation
     p-values: Phipson and Smyth, Stat. Appl. Genet. Mol. Biol. 2010.
   - Variance stabilisation of counts: Anders and Huber, Genome Biol. 2010;
@@ -27,7 +29,7 @@ Some code (sparse matrices, the variance-stabilising transform, the CUDA
 backend) takes ideas from henriksson-lab/sparse-opls (MIT licence, same
 author).
 
-R ropls (CeCILL), DESeq2 (LGPL), OmicsPLS (GPL-3) and multiblock (GPL) are
-used only as black-box numerical references, through tests/ropls/gen_fixtures.R
-and tests/reference/gen_reference.R. None of their code is ported, and the
+R ropls (CeCILL), DESeq2 (LGPL), OmicsPLS (GPL-3), multiblock (GPL) and pls
+(GPL) are used only as black-box numerical references, through the R scripts
+in tests/ropls and tests/reference. None of their code is ported, and the
 fixtures in tests/data are generated from synthetic data.

@@ -1,12 +1,13 @@
 //! Comparison with R: base distributions, DESeq2 (VST), OmicsPLS (O2PLS) and
-//! multiblock (MB-PLS). Fixtures come from `tests/reference/gen_reference.R`.
+//! multiblock (MB-PLS), pls (jack-knife). Fixtures come from `tests/reference/gen_reference.R`.
 
 #![allow(clippy::needless_range_loop)]
 
+use chemo::jackknife::Centre;
 use chemo::multiblock::{BlockWeight, MbPls};
 use chemo::stats::*;
 use chemo::vst::{nb_cr_loglik, parametric_fit, vst_value, SizeFactors, Vst};
-use chemo::{CsrMat, Mat, O2pls, O2plsOptions, PlsOptions, Scaling};
+use chemo::{CsrMat, Folds, Mat, O2pls, O2plsOptions, Pls, PlsOptions, Scaling};
 use serde_json::Value;
 
 fn load(name: &str) -> Value {
@@ -254,4 +255,45 @@ fn mbpls_matches_multiblock() {
     for (b, bs) in d["blockScores"].as_array().unwrap().iter().enumerate() {
         close_cols(&format!("block {b} scores"), &m.blocks.block_scores[b], &mat(bs), 1e-8);
     }
+}
+
+/// Largest absolute difference relative to the largest reference value.
+fn mat_rel(ours: &Mat, theirs: &Mat) -> f64 {
+    assert_eq!((ours.nrows(), ours.ncols()), (theirs.nrows(), theirs.ncols()));
+    let top = theirs.as_slice().iter().fold(0.0f64, |a, b| a.max(b.abs()));
+    ours.as_slice().iter().zip(theirs.as_slice()).fold(0.0f64, |a, (x, y)| a.max((x - y).abs())) / top
+}
+
+/// Jack-knife of PLS coefficients against R pls (`var.jack`) on sacurine.
+fn check_jackknife(name: &str) {
+    let fx = load(name);
+    let x = mat(&load("sacurine_x")["x"]);
+    let y = mat(&fx["y"]);
+    let a = fx["ncomp"].as_u64().unwrap() as usize;
+    let opts = PlsOptions { n_components: Some(a), folds: Some(Folds::Interleaved(7)), ..Default::default() };
+    let m = Pls::fit(&x, &y, &opts).unwrap();
+    let d = mat_rel(&m.coefficients, &mat(&fx["coef"]));
+    assert!(d < 1e-8, "{name}: coefficients differ by {d}");
+    let segs = &m.segment_models.as_ref().unwrap().coefficients;
+    for (g, theirs) in fx["segmentCoef"].as_array().unwrap().iter().enumerate() {
+        let d = mat_rel(&segs[g], &mat(theirs));
+        assert!(d < 1e-8, "{name}: segment {g} coefficients differ by {d}");
+    }
+    for (centre, key) in [(Centre::Full, "varMartens"), (Centre::Mean, "varTukey")] {
+        let j = m.coefficient_jackknife(centre).unwrap();
+        let mut var = j.se.clone();
+        var.as_mut_slice().iter_mut().for_each(|v| *v *= *v);
+        let d = mat_rel(&var, &mat(&fx[key]));
+        assert!(d < 1e-7, "{name}: {key} differs by {d}");
+    }
+}
+
+#[test]
+fn jackknife_matches_pls_single_response() {
+    check_jackknife("jackknife_age");
+}
+
+#[test]
+fn jackknife_matches_pls_two_responses() {
+    check_jackknife("jackknife_age_bmi");
 }
