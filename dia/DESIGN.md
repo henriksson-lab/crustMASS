@@ -221,7 +221,27 @@ ported. DIA-NN is closed, so only its papers are used.
       identical results): the 1:65 library from 1,598 s to 737 s.
     - mzdata `TDFSpectrumReader::new_without_checksum` (each of the 17
       readers hashed the 1.8 GB `analysis.tdf_bin`).
-    - Open: better separation at low prevalence.
+    - With today's speedups and the selection start: the same 1,664 in
+      5,430 s. The combined start does worse in calibration on the full
+      library (4, 176, 124 identifications at samples of 0.3M, 1.2M and
+      4.7M targets), so the full library runs with
+      `--initial-score selection`.
+    - Diagnosis on the full library: for 84% of DIA-NN's precursors our
+      best candidate is within 6 s of DIA-NN's apex, so peak picking is
+      mostly right; of those only 22% pass 1% FDR. With 4.7M decoys a
+      precursor must beat about the 99.9997th decoy percentile. 75% of
+      the decoys above the 99.99th percentile elute in 60-120 s (the
+      crowded first quarter of the 7 min gradient) and are short
+      (median length 9).
+    - Observed retention time as a feature (`rt`) and MLP self-training
+      on targets at 5% FDR (`--mlp-self-rounds`, default 2, kept only when
+      it gains; in practice it helps in calibration, not in the main
+      pass): 1:65 4,959 to 5,182; full library 1,664 to 2,231 precursors
+      (2,094 among DIA-NN's), 700 protein groups, 2,537 s (calibration
+      now succeeds at 1.2M targets). Astral A full library 85,254 to
+      89,559 (8,212 protein groups); Astral 10% library 8,739 to 9,314.
+    - Open: better separation at low prevalence, e.g. a feature for
+      fragments already explained by a co-eluting identification.
   - Second pass from a single run adds nothing (QE 54,247 to 53,785;
     Exploris 22,561 to 22,466): the refined library holds only that run's
     identifications. Its use is multi-run match-between-runs.
