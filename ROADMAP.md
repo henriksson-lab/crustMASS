@@ -9,7 +9,7 @@ Status as of 2026-12-14. Gap numbers refer to `OPEN_SOURCE_GAPS.md`.
 | A. DIA engine | `dia/` | 1, 9 | Active. Astral and QE competitive with DIA-NN; timsTOF behind at low prevalence. |
 | B. Metabolomics LC-MS annotation | `metab/` | 2, 3 | Feature finding, alignment and gap filling, entropy library search with curated MassBank. Next: benchmark against standards, recalibration, formulas, FDR. |
 | C. Readers: SCIEX and mzPeak | `mzdata/` (fork) | 4 | To start. |
-| D. Multivariate statistics (SIMCA-like) | `chemo/` | - | Active. Preprocessing, PCA, PLS(-DA), OPLS(-DA) with CV match ropls. |
+| D. Multivariate statistics (SIMCA-like) | `chemo/` | - | Done. All items below; checked against ropls, DESeq2, OmicsPLS, multiblock. |
 
 Out of scope for now: the GUI (gap 6), GC-MS (7), biopharma (8), MS imaging (10)
 and flux (11).

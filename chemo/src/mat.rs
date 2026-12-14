@@ -4,6 +4,8 @@
 //! contiguously because most chemometric operations (scaling, `X'u`,
 //! deflation) run per variable.
 
+use rayon::prelude::*;
+
 use crate::{ChemoError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +177,8 @@ impl Mat {
 pub(crate) fn xt_u_scaled(x: &Mat, u: &[f64]) -> Vec<f64> {
     let uu: f64 = u.iter().map(|v| v * v).sum();
     (0..x.ncols())
+        .into_par_iter()
+        .with_min_len(64)
         .map(|j| {
             let mut num = 0.0;
             let mut den = 0.0;
@@ -206,45 +210,54 @@ pub enum MissingScores {
     #[default]
     Rescale,
     /// Treat missing entries as zero, `t_i = sum_{j observed} x_ij w_j`,
-    /// as R ropls does.
+    /// as R ropls does in PCA.
     Zero,
 }
+
+const ROW_CHUNK: usize = 2048;
 
 /// `Xw`, with missing values handled as `mode` says. Without missing values
 /// both modes give exactly `Xw`.
 pub(crate) fn x_w(x: &Mat, w: &[f64], mode: MissingScores) -> Vec<f64> {
     let n = x.nrows();
-    let mut num = vec![0.0; n];
-    if mode == MissingScores::Zero || !x.has_missing() {
+    let rescale = mode == MissingScores::Rescale && x.has_missing();
+    let ww: f64 = w.iter().map(|v| v * v).sum();
+    let mut out = vec![0.0; n];
+    out.par_chunks_mut(ROW_CHUNK).enumerate().for_each(|(c, chunk)| {
+        let r0 = c * ROW_CHUNK;
+        let len = chunk.len();
+        let mut den = if rescale { vec![0.0; len] } else { vec![] };
         for (j, &wj) in w.iter().enumerate() {
-            for (t, &xi) in num.iter_mut().zip(x.col(j)) {
+            let col = &x.col(j)[r0..r0 + len];
+            for (k, &xi) in col.iter().enumerate() {
                 if !xi.is_nan() {
-                    *t += xi * wj;
+                    chunk[k] += xi * wj;
+                    if rescale {
+                        den[k] += wj * wj;
+                    }
                 }
             }
         }
-        return num;
-    }
-    let ww: f64 = w.iter().map(|v| v * v).sum();
-    let mut den = vec![0.0; n];
-    for (j, &wj) in w.iter().enumerate() {
-        for (i, &xi) in x.col(j).iter().enumerate() {
-            if !xi.is_nan() {
-                num[i] += xi * wj;
-                den[i] += wj * wj;
+        if rescale {
+            for (t, d) in chunk.iter_mut().zip(&den) {
+                *t = if *d > 0.0 { *t / d * ww } else { 0.0 };
             }
         }
-    }
-    num.iter().zip(&den).map(|(&a, &d)| if d > 0.0 { a / d * ww } else { 0.0 }).collect()
+    });
+    out
 }
 
 /// `X -= t p'`, leaving missing entries missing.
 pub(crate) fn deflate(x: &mut Mat, t: &[f64], p: &[f64]) {
-    for (j, &pj) in p.iter().enumerate() {
-        for (xi, &ti) in x.col_mut(j).iter_mut().zip(t) {
+    let n = x.nrows;
+    if n == 0 {
+        return;
+    }
+    x.data.par_chunks_mut(n).zip(p.par_iter()).with_min_len(16).for_each(|(col, &pj)| {
+        for (xi, &ti) in col.iter_mut().zip(t) {
             *xi -= ti * pj;
         }
-    }
+    });
 }
 
 /// Sum of squares of `t p'` over the entries where `x` is observed.

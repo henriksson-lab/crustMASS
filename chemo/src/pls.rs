@@ -1,7 +1,11 @@
 //! PLS regression and PLS-DA by NIPALS, with cross-validation.
 
+use rayon::prelude::*;
+
 use crate::cv::Folds;
-use crate::mat::{deflate, dot, normalize, outer_sum_sq, solve, x_w, xt_u_scaled, Mat, MissingScores};
+use crate::diagnostics::{LatentModel, Residuals};
+use crate::kernel::{Data, Kernel};
+use crate::mat::{dot, normalize, solve, Mat, MissingScores};
 use crate::preprocess::{ColumnScaler, Scaling};
 use crate::{ChemoError, Result};
 
@@ -67,14 +71,20 @@ pub struct Pls {
     /// cross-validation.
     pub q2: Vec<f64>,
     pub q2_cum: Vec<f64>,
+    /// Cross-validated predictions of Y (original units) from models refitted
+    /// without each segment, with all components; `None` without
+    /// cross-validation.
+    pub cv_predictions: Option<Mat>,
     /// Variable importance in projection, one per X variable.
     pub vip: Vec<f64>,
     pub iterations: Vec<usize>,
     /// Class labels when the model is a PLS-DA (see [`Pls::fit_da`]).
     pub classes: Option<Vec<String>>,
+    pub residuals: Residuals,
     pub missing: MissingScores,
 }
 
+#[derive(Clone)]
 pub(crate) struct Component {
     pub t: Vec<f64>,
     pub u: Vec<f64>,
@@ -86,7 +96,7 @@ pub(crate) struct Component {
 
 /// One NIPALS PLS component of the (deflated, scaled) `e` and `f`. `f` must
 /// be complete.
-pub(crate) fn pls_component(e: &Mat, f: &Mat, tol: f64, max_iter: usize, mode: MissingScores) -> Component {
+pub(crate) fn pls_component<K: Kernel>(e: &K, f: &Mat, tol: f64, max_iter: usize) -> Component {
     let m = f.ncols();
     let j0 = (0..m).max_by(|&a, &b| dot(f.col(a), f.col(a)).total_cmp(&dot(f.col(b), f.col(b)))).unwrap_or(0);
     let mut u = f.col(j0).to_vec();
@@ -96,9 +106,9 @@ pub(crate) fn pls_component(e: &Mat, f: &Mat, tol: f64, max_iter: usize, mode: M
     let mut iter = 0;
     while iter < max_iter {
         iter += 1;
-        w = xt_u_scaled(e, &u);
+        w = e.tmul_scaled(&u);
         normalize(&mut w);
-        let t_new = x_w(e, &w, mode);
+        let t_new = e.mul(&w);
         let tt = dot(&t_new, &t_new);
         c = (0..m).map(|k| dot(f.col(k), &t_new) / tt).collect();
         let cc = dot(&c, &c);
@@ -109,19 +119,93 @@ pub(crate) fn pls_component(e: &Mat, f: &Mat, tol: f64, max_iter: usize, mode: M
             break;
         }
     }
-    let p = xt_u_scaled(e, &t);
+    let p = e.tmul_scaled(&t);
     Component { t, u, w, p, c, iter }
 }
 
+pub(crate) fn deflate_y(f: &mut Mat, t: &[f64], c: &[f64]) {
+    for (k, &ck) in c.iter().enumerate() {
+        for (fi, &ti) in f.col_mut(k).iter_mut().zip(t) {
+            *fi -= ti * ck;
+        }
+    }
+}
+
+pub(crate) struct CoreFit<K> {
+    pub comps: Vec<Component>,
+    pub r2x: Vec<f64>,
+    pub r2y: Vec<f64>,
+    pub q2: Vec<f64>,
+    pub e: K,
+}
+
+/// NIPALS PLS on a scaled kernel and scaled Y. With `splits`, each component
+/// is cross-validated on the deflated matrices (SIMCA's scheme). With `auto`,
+/// stops at the first component failing the N4/R1 rules.
+pub(crate) fn fit_core<K: Kernel>(
+    k0: &K,
+    ys: &Mat,
+    target: usize,
+    auto: bool,
+    splits: Option<&[(Vec<usize>, Vec<usize>)]>,
+    tol: f64,
+    max_iter: usize,
+) -> CoreFit<K> {
+    let n = k0.nrows();
+    let q2_limit = if n > 100 { 0.0 } else { 0.05 };
+    let ss_x = k0.sum_sq();
+    let ss_y = ys.sum_sq();
+    let mut e = k0.clone();
+    let mut f = ys.clone();
+    let mut out = CoreFit { comps: vec![], r2x: vec![], r2y: vec![], q2: vec![], e: k0.clone() };
+    for _ in 0..target {
+        let press = splits.map(|s| press_one_component(&e, &f, s, tol, max_iter));
+        let comp = pls_component(&e, &f, tol, max_iter);
+        let ss_f = f.sum_sq();
+        let r2y_a = dot(&comp.t, &comp.t) * dot(&comp.c, &comp.c) / ss_y;
+        let q2_a = press.map(|pr| 1.0 - pr / ss_f);
+        if auto && (r2y_a < 0.01 || q2_a.unwrap_or(1.0) < q2_limit) {
+            break;
+        }
+        out.r2x.push(e.outer_ss(&comp.t, &comp.p) / ss_x);
+        out.r2y.push(r2y_a);
+        if let Some(q) = q2_a {
+            out.q2.push(q);
+        }
+        e.deflate(&comp.t, &comp.p);
+        deflate_y(&mut f, &comp.t, &comp.c);
+        out.comps.push(comp);
+    }
+    out.e = e;
+    out
+}
+
+/// Scaled predictions of a kernel (rows to predict) from components.
+pub(crate) fn predict_scaled<K: Kernel>(mut k: K, comps: &[Component], m: usize) -> Mat {
+    let mut y = Mat::zeros(k.nrows(), m);
+    for c in comps {
+        let t = k.mul(&c.w);
+        k.deflate(&t, &c.p);
+        deflate_y(&mut y, &t, &c.c.iter().map(|v| -v).collect::<Vec<_>>());
+    }
+    y
+}
+
 impl Pls {
-    /// Fit a PLS regression of `y` (`n x m`, complete) on `x` (`n x p`,
-    /// missing values allowed).
+    /// Fit a PLS regression of `y` (`n x m`, complete) on `x` (`n x p`; dense
+    /// with optional missing values, sparse, or on a GPU).
     ///
     /// With `n_components = None`, components are added (at most
     /// [`PLS_AUTO_MAX`]) while the new component has R2Y >= 0.01 and
     /// Q2 >= 0.05 (Q2 >= 0 with more than 100 observations): the N4 and R1
     /// rules of SIMCA and ropls.
-    pub fn fit(x: &Mat, y: &Mat, opts: &PlsOptions) -> Result<Pls> {
+    pub fn fit<D: Data>(x: &D, y: &Mat, opts: &PlsOptions) -> Result<Pls> {
+        Self::fit_with_scaler(x, y, ColumnScaler::fit_data(x, opts.scaling), opts)
+    }
+
+    /// Fit with a given X scaler instead of `opts.scaling` (used for
+    /// block-scaled multiblock models).
+    pub fn fit_with_scaler<D: Data>(x: &D, y: &Mat, x_scaler: ColumnScaler, opts: &PlsOptions) -> Result<Pls> {
         let (n, p) = (x.nrows(), x.ncols());
         if y.nrows() != n {
             return Err(ChemoError::Shape(format!("X has {n} rows but Y has {}", y.nrows())));
@@ -129,12 +213,11 @@ impl Pls {
         if y.ncols() == 0 || y.has_missing() {
             return Err(ChemoError::Param("Y must have at least one column and no missing values".into()));
         }
-        if n < 2 || p < 1 {
-            return Err(ChemoError::Shape(format!("PLS needs at least 2 rows and 1 column, got {n} x {p}")));
+        if n < 3 || p < 1 {
+            return Err(ChemoError::Shape(format!("PLS needs at least 3 rows and 1 column, got {n} x {p}")));
         }
-        let x_scaler = ColumnScaler::fit(x, opts.scaling);
         let y_scaler = ColumnScaler::fit(y, opts.y_scaling);
-        let xs = x_scaler.transform(x)?;
+        let k0 = x.kernel(&x_scaler, opts.missing)?;
         let ys = y_scaler.transform(y)?;
         let max_rank = (n - 1).min(p);
         let (target, auto) = match opts.n_components {
@@ -153,41 +236,21 @@ impl Pls {
             Some(f) => Some(f.splits(n)?),
             None => None,
         };
-        let q2_limit = if n > 100 { 0.0 } else { 0.05 };
-
-        let ss_x = xs.sum_sq();
-        let ss_y = ys.sum_sq();
-        let mut e = xs.clone();
-        let mut f = ys.clone();
-        let mut comps: Vec<Component> = vec![];
-        let (mut r2x, mut r2y, mut q2) = (vec![], vec![], vec![]);
-        for _ in 0..target {
-            let press = splits.as_ref().map(|s| press_one_component(&e, &f, s, opts.tol, opts.max_iter, opts.missing));
-            let comp = pls_component(&e, &f, opts.tol, opts.max_iter, opts.missing);
-            let ss_f = f.sum_sq();
-            let r2y_a = outer_sum_sq(&f, &comp.t, &comp.c) / ss_y;
-            let q2_a = press.map(|pr| 1.0 - pr / ss_f);
-            if auto && (r2y_a < 0.01 || q2_a.unwrap() < q2_limit) {
-                break;
-            }
-            r2x.push(outer_sum_sq(&e, &comp.t, &comp.p) / ss_x);
-            r2y.push(r2y_a);
-            if let Some(q) = q2_a {
-                q2.push(q);
-            }
-            deflate(&mut e, &comp.t, &comp.p);
-            for k in 0..f.ncols() {
-                let ck = comp.c[k];
-                for (fi, &ti) in f.col_mut(k).iter_mut().zip(&comp.t) {
-                    *fi -= ti * ck;
-                }
-            }
-            comps.push(comp);
-        }
-        if comps.is_empty() {
+        let core = fit_core(&k0, &ys, target, auto, splits.as_deref(), opts.tol, opts.max_iter);
+        if core.comps.is_empty() {
             return Err(ChemoError::NoSignificantComponent);
         }
-        let mut m = Self::assemble(x_scaler, y_scaler, comps, r2x, r2y, q2);
+        let a = core.comps.len();
+        let cv_predictions = match &splits {
+            Some(s) => {
+                let yp = cv_predict(&k0, &ys, s, a, opts);
+                Some(y_scaler.inverse_transform(&yp)?)
+            }
+            None => None,
+        };
+        let residuals = Residuals::from_kernels(&k0, &core.e);
+        let mut m = Self::assemble(x_scaler, y_scaler, core.comps, core.r2x, core.r2y, core.q2, residuals);
+        m.cv_predictions = cv_predictions;
         m.missing = opts.missing;
         Ok(m)
     }
@@ -195,7 +258,7 @@ impl Pls {
     /// PLS-DA: `labels` are class names, one per observation. Classes are
     /// sorted; with two classes Y is a single 0/1 column (1 for the second
     /// class), otherwise one indicator column per class.
-    pub fn fit_da<S: AsRef<str>>(x: &Mat, labels: &[S], opts: &PlsOptions) -> Result<Pls> {
+    pub fn fit_da<D: Data, S: AsRef<str>>(x: &D, labels: &[S], opts: &PlsOptions) -> Result<Pls> {
         let (y, classes) = dummy_y(labels)?;
         let mut m = Self::fit(x, &y, opts)?;
         m.classes = Some(classes);
@@ -209,11 +272,11 @@ impl Pls {
         r2x: Vec<f64>,
         r2y: Vec<f64>,
         q2: Vec<f64>,
+        residuals: Residuals,
     ) -> Pls {
         let n = comps[0].t.len();
         let p = comps[0].w.len();
         let m = comps[0].c.len();
-        let a = comps.len();
         let mut scores = Mat::empty(n);
         let mut y_scores = Mat::empty(n);
         let mut weights = Mat::empty(p);
@@ -228,16 +291,9 @@ impl Pls {
             y_weights.push_col(&c.c);
             iterations.push(c.iter);
         }
-        // W* = W (P'W)^-1, computed as ((P'W)' \ W')'.
-        let ptw = loadings.transpose().matmul(&weights);
-        let weights_star =
-            solve(&ptw.transpose(), &weights.transpose()).map(|m| m.transpose()).unwrap_or_else(|| weights.clone());
+        let weights_star = w_star(&weights, &loadings);
         let coefficients = weights_star.matmul(&y_weights.transpose());
         let vip = vip_pls(&weights, &r2y);
-        let r2x_cum = cumsum(&r2x);
-        let r2y_cum = cumsum(&r2y);
-        let q2_cum = q2_cumulative(&q2);
-        debug_assert_eq!(r2x.len(), a);
         Pls {
             x_scaler,
             y_scaler,
@@ -248,15 +304,17 @@ impl Pls {
             y_weights,
             y_scores,
             coefficients,
+            r2x_cum: cumsum(&r2x),
             r2x,
-            r2x_cum,
+            r2y_cum: cumsum(&r2y),
             r2y,
-            r2y_cum,
+            q2_cum: q2_cumulative(&q2),
             q2,
-            q2_cum,
+            cv_predictions: None,
             vip,
             iterations,
             classes: None,
+            residuals,
             missing: MissingScores::default(),
         }
     }
@@ -266,24 +324,17 @@ impl Pls {
     }
 
     /// X scores of new (unscaled) observations; missing values are allowed.
-    pub fn transform(&self, x: &Mat) -> Result<Mat> {
-        let mut e = self.x_scaler.transform(x)?;
-        let mut t = Mat::empty(x.nrows());
-        for a in 0..self.n_components() {
-            let ta = x_w(&e, self.weights.col(a), self.missing);
-            deflate(&mut e, &ta, self.loadings.col(a));
-            t.push_col(&ta);
-        }
-        Ok(t)
+    pub fn transform<D: Data>(&self, x: &D) -> Result<Mat> {
+        Ok(self.project(x)?.scores)
     }
 
     /// Predicted Y in original units, using all components.
-    pub fn predict(&self, x: &Mat) -> Result<Mat> {
+    pub fn predict<D: Data>(&self, x: &D) -> Result<Mat> {
         self.predict_with(x, self.n_components())
     }
 
     /// Predicted Y in original units, using the first `a` components.
-    pub fn predict_with(&self, x: &Mat, a: usize) -> Result<Mat> {
+    pub fn predict_with<D: Data>(&self, x: &D, a: usize) -> Result<Mat> {
         let t = self.transform(x)?;
         let mut ys = Mat::zeros(x.nrows(), self.y_weights.nrows());
         for k in 0..ys.ncols() {
@@ -299,9 +350,14 @@ impl Pls {
 
     /// Fitted Y for the training data, in original units.
     pub fn fitted(&self) -> Result<Mat> {
-        let mut ys = self.scores.matmul(&self.y_weights.transpose());
-        ys = self.y_scaler.inverse_transform(&ys)?;
-        Ok(ys)
+        let ys = self.scores.matmul(&self.y_weights.transpose());
+        self.y_scaler.inverse_transform(&ys)
+    }
+
+    /// Regression coefficients for unscaled X and Y:
+    /// `y = b0 + X B` (returns `(b0, B)` with `B` of size `p x m`).
+    pub fn coefficients_original(&self) -> (Vec<f64>, Mat) {
+        original_coefficients(&self.coefficients, &self.x_scaler, &self.y_scaler)
     }
 
     /// Root mean square error of estimation per Y column:
@@ -310,14 +366,103 @@ impl Pls {
         rmsee(y, &self.fitted()?, self.n_components())
     }
 
+    /// Root mean square error of cross-validation per Y column:
+    /// `sqrt(PRESS / n)` from [`Pls::cv_predictions`].
+    pub fn rmsecv(&self, y: &Mat) -> Option<Vec<f64>> {
+        let cv = self.cv_predictions.as_ref()?;
+        Some(
+            (0..y.ncols())
+                .map(|k| {
+                    let ss: f64 = y.col(k).iter().zip(cv.col(k)).map(|(a, b)| (a - b).powi(2)).sum();
+                    (ss / y.nrows() as f64).sqrt()
+                })
+                .collect(),
+        )
+    }
+
     /// Predicted class for each observation (PLS-DA only): the class with the
     /// largest predicted indicator, or for two classes the second class when
     /// the prediction exceeds 0.5.
-    pub fn predict_class(&self, x: &Mat) -> Result<Vec<String>> {
+    pub fn predict_class<D: Data>(&self, x: &D) -> Result<Vec<String>> {
         let classes = self.classes.as_ref().ok_or_else(|| ChemoError::Param("not a PLS-DA model".into()))?;
-        let yp = self.predict(x)?;
-        Ok(classify(&yp, classes))
+        Ok(classify(&self.predict(x)?, classes))
     }
+
+    /// Cross-validated class predictions (PLS-DA with cross-validation).
+    pub fn cv_classes(&self) -> Option<Vec<String>> {
+        Some(classify(self.cv_predictions.as_ref()?, self.classes.as_ref()?))
+    }
+}
+
+impl LatentModel for Pls {
+    fn x_scaler(&self) -> &ColumnScaler {
+        &self.x_scaler
+    }
+    fn all_scores(&self) -> Mat {
+        self.scores.clone()
+    }
+    fn projection_weights(&self) -> Mat {
+        self.weights_star.clone()
+    }
+    fn residuals(&self) -> &Residuals {
+        &self.residuals
+    }
+    fn missing(&self) -> MissingScores {
+        self.missing
+    }
+    fn project_kernel<K: Kernel>(&self, mut k: K) -> (Mat, K) {
+        let mut t = Mat::empty(k.nrows());
+        for a in 0..self.n_components() {
+            let ta = k.mul(self.weights.col(a));
+            k.deflate(&ta, self.loadings.col(a));
+            t.push_col(&ta);
+        }
+        (t, k)
+    }
+}
+
+/// `W* = W (P'W)^-1`.
+pub(crate) fn w_star(weights: &Mat, loadings: &Mat) -> Mat {
+    let ptw = loadings.transpose().matmul(weights);
+    solve(&ptw.transpose(), &weights.transpose()).map(|m| m.transpose()).unwrap_or_else(|| weights.clone())
+}
+
+/// Coefficients for unscaled data from coefficients `B` for scaled data.
+pub(crate) fn original_coefficients(b: &Mat, xs: &ColumnScaler, ys: &ColumnScaler) -> (Vec<f64>, Mat) {
+    let mut bo = Mat::zeros(b.nrows(), b.ncols());
+    let mut b0 = vec![0.0; b.ncols()];
+    for k in 0..b.ncols() {
+        let mut c = ys.mean[k];
+        for j in 0..b.nrows() {
+            let v = b.get(j, k) * ys.scale[k] / xs.scale[j];
+            bo.set(j, k, v);
+            c -= v * xs.mean[j];
+        }
+        b0[k] = c;
+    }
+    (b0, bo)
+}
+
+/// Cross-validated predictions (scaled units) from models with `a`
+/// components refitted without each segment on the globally scaled data.
+fn cv_predict<K: Kernel>(k0: &K, ys: &Mat, splits: &[(Vec<usize>, Vec<usize>)], a: usize, opts: &PlsOptions) -> Mat {
+    let parts: Vec<(Vec<usize>, Mat)> = splits
+        .par_iter()
+        .map(|(train, test)| {
+            let core =
+                fit_core(&k0.select_rows(train), &ys.select_rows(train), a, false, None, opts.tol, opts.max_iter);
+            (test.clone(), predict_scaled(k0.select_rows(test), &core.comps, ys.ncols()))
+        })
+        .collect();
+    let mut out = Mat::zeros(ys.nrows(), ys.ncols());
+    for (test, yp) in parts {
+        for k in 0..ys.ncols() {
+            for (r, &i) in test.iter().enumerate() {
+                out.set(i, k, yp.get(r, k));
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn classify(yp: &Mat, classes: &[String]) -> Vec<String> {
@@ -348,7 +493,7 @@ pub(crate) fn rmsee(y: &Mat, fit: &Mat, a: usize) -> Result<Vec<f64>> {
 
 /// Dummy Y for discriminant analysis: sorted class names, and a single 0/1
 /// column (second class = 1) for two classes, else one column per class.
-pub(crate) fn dummy_y<S: AsRef<str>>(labels: &[S]) -> Result<(Mat, Vec<String>)> {
+pub fn dummy_y<S: AsRef<str>>(labels: &[S]) -> Result<(Mat, Vec<String>)> {
     let mut classes: Vec<String> = labels.iter().map(|s| s.as_ref().to_string()).collect();
     classes.sort();
     classes.dedup();
@@ -371,27 +516,28 @@ pub(crate) fn dummy_y<S: AsRef<str>>(labels: &[S]) -> Result<(Mat, Vec<String>)>
 /// PRESS of one new component, cross-validated on the current deflated
 /// matrices (SIMCA's scheme): for each segment, fit the component on the
 /// other rows and predict the held-out rows of `f`.
-fn press_one_component(
-    e: &Mat,
+fn press_one_component<K: Kernel>(
+    e: &K,
     f: &Mat,
     splits: &[(Vec<usize>, Vec<usize>)],
     tol: f64,
     max_iter: usize,
-    mode: MissingScores,
 ) -> f64 {
-    let mut press = 0.0;
-    for (train, test) in splits {
-        let comp = pls_component(&e.select_rows(train), &f.select_rows(train), tol, max_iter, mode);
-        let et = e.select_rows(test);
-        let t = x_w(&et, &comp.w, mode);
-        for k in 0..f.ncols() {
-            for (ii, &i) in test.iter().enumerate() {
-                let r = f.get(i, k) - t[ii] * comp.c[k];
-                press += r * r;
+    splits
+        .par_iter()
+        .map(|(train, test)| {
+            let comp = pls_component(&e.select_rows(train), &f.select_rows(train), tol, max_iter);
+            let t = e.select_rows(test).mul(&comp.w);
+            let mut press = 0.0;
+            for k in 0..f.ncols() {
+                for (ii, &i) in test.iter().enumerate() {
+                    let r = f.get(i, k) - t[ii] * comp.c[k];
+                    press += r * r;
+                }
             }
-        }
-    }
-    press
+            press
+        })
+        .sum()
 }
 
 /// VIP for PLS: `sqrt(p * sum_a SSY_a (w_ja / |w_a|)^2 / sum_a SSY_a)`.
@@ -403,8 +549,7 @@ pub(crate) fn vip_pls(w: &Mat, ssy: &[f64]) -> Vec<f64> {
             let s: f64 = (0..w.ncols())
                 .map(|a| {
                     let wa = w.col(a);
-                    let nn = dot(wa, wa);
-                    ssy[a] * wa[j] * wa[j] / nn
+                    ssy[a] * wa[j] * wa[j] / dot(wa, wa)
                 })
                 .sum();
             (p as f64 * s / tot).sqrt()

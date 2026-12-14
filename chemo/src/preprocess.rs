@@ -8,6 +8,7 @@
 //!
 //! Missing values are `NaN` throughout and are skipped in all statistics.
 
+use crate::kernel::Data;
 use crate::mat::Mat;
 use crate::{ChemoError, Result};
 
@@ -44,14 +45,19 @@ pub struct ColumnScaler {
 
 impl ColumnScaler {
     pub fn fit(x: &Mat, scaling: Scaling) -> Self {
-        let p = x.ncols();
-        let mut mean = vec![0.0; p];
-        let mut sd = vec![0.0; p];
-        for j in 0..p {
-            let (m, v) = mean_var(x.col(j));
-            mean[j] = m;
-            sd[j] = v.sqrt();
-        }
+        let (mean, var): (Vec<f64>, Vec<f64>) = (0..x.ncols()).map(|j| mean_var(x.col(j))).unzip();
+        Self::from_mean_var(mean, &var, scaling)
+    }
+
+    /// Fit on any [`Data`] (dense, sparse, GPU).
+    pub fn fit_data<D: Data + ?Sized>(x: &D, scaling: Scaling) -> Self {
+        let (mean, var) = x.column_mean_var();
+        Self::from_mean_var(mean, &var, scaling)
+    }
+
+    /// Build from column means and sample variances.
+    pub fn from_mean_var(mut mean: Vec<f64>, var: &[f64], scaling: Scaling) -> Self {
+        let sd: Vec<f64> = var.iter().map(|v| v.sqrt()).collect();
         let scale: Vec<f64> = sd
             .iter()
             .map(|&s| {
@@ -67,7 +73,14 @@ impl ColumnScaler {
         if scaling == Scaling::None {
             mean.iter_mut().for_each(|m| *m = 0.0);
         }
+        // A column with no observed value cannot be centred; leave it at 0.
+        mean.iter_mut().filter(|m| m.is_nan()).for_each(|m| *m = 0.0);
         ColumnScaler { scaling, mean, sd, scale }
+    }
+
+    /// Whether the columns are centred (all scalings except `None`).
+    pub fn centred(&self) -> bool {
+        self.scaling != Scaling::None
     }
 
     pub fn transform(&self, x: &Mat) -> Result<Mat> {

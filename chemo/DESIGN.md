@@ -2,23 +2,61 @@
 
 Multivariate statistics in the style of SIMCA, for any numeric matrix (MS,
 transcriptomics, imaging features, clinical tables). The crate has no MS
-dependencies and no runtime dependencies at all, so it can be split out later.
-See ROADMAP.md, workstream D.
+dependencies; the library itself needs only rayon (plus clap for the CLI and
+cudarc for the optional GPU backend), so it can be split out later. See
+ROADMAP.md, workstream D.
 
-## Status
+## Modules
 
 | Module | Contents |
 | --- | --- |
-| `mat` | Dense column-major `Mat`, `NaN` = missing. NIPALS kernels (`X'u`, `Xw`, deflation) that skip missing entries. |
+| `mat` | Dense column-major `Mat`, `NaN` = missing. NIPALS kernels (`X'u`, `Xw`, deflation) that skip missing entries, parallel over rows (rayon). |
+| `kernel` | The backend interface. `Kernel`: products with the scaled, deflated matrix, deflation, sums of squares, row subsets. `Data`: anything a model can be fitted on. `DenseKernel` (explicit copy, missing values) and `ImplicitKernel<L: LinOp>` (centring, scaling and deflation applied as rank-one corrections on top of a fixed operator, so sparse and GPU matrices are never densified). |
+| `sparse` | `CsrMat` (shared CSR storage) implementing `LinOp` and `Data`. |
+| `gpu` | Feature `cuda`: `GpuMat`, a dense (cuBLAS `gemv`) or CSR (cuSPARSE `SpMV`) matrix on the device implementing `LinOp`/`Data`. |
 | `preprocess` | `ColumnScaler` (none, centre, Pareto, UV), log transform, generalised log, row normalisation (total sum, median, unit norm, PQN), imputation, zero-variance detection. |
-| `pca` | NIPALS PCA with missing data, projection of new rows. |
-| `pls` | NIPALS PLS (one or more responses) and PLS-DA, W*, coefficients, VIP, CV Q2, autofit. |
-| `opls` | OPLS and OPLS-DA (one predictive component, K orthogonal), CV Q2, VIP4 predictive and orthogonal, autofit, prediction. |
+| `vst` | DESeq2-style variance-stabilising transform for counts: size factors (median ratio, poscounts, total count), per-feature negative binomial dispersion (Cox-Reid adjusted MLE), parametric trend `a0 + a1/mu` (gamma GLM, identity link, iterative outlier exclusion), closed-form VST. Dense and sparse input. |
+| `pca` | NIPALS PCA with missing data, SIMCA-style element-wise cross-validation (Q2 per component; autofit by Q2), projection of new rows. |
+| `pls` | NIPALS PLS (one or more responses) and PLS-DA, W*, coefficients (also for unscaled data), VIP, CV Q2 and CV predictions, autofit. |
+| `opls` | OPLS and OPLS-DA (one predictive component, K orthogonal), CV Q2 and predictions, VIP4 predictive and orthogonal, S-plot, autofit, prediction. |
+| `o2pls` | O2PLS: the simultaneous algorithm (as OmicsPLS) and the sequential Trygg-Wold one; joint, X-orthogonal and Y-orthogonal parts, inner relations, both-way prediction, R2/Q2 per part. Wide blocks use a subspace-iteration SVD of `X'Y` without forming it. |
+| `multiblock` | MB-PCA and MB-PLS (concatenated block-scaled blocks; super weights, block weights, block scores, block importance), hierarchical models (base PCA/PLS per block, top PCA/PLS on their scores). |
+| `batch` | Batch evolution models (Wold 1998): observation-level PLS against maturity, per-batch score/DModX trajectories on a common maturity grid, control bands, monitoring of new batches, batch-level models on unfolded trajectories. |
+| `diagnostics` | `LatentModel` (implemented by PCA, PLS and OPLS): Hotelling T2 and its F-based limit and ellipse, DModX (normalised, with SIMCA's correction factor) and its limit, R2 per variable, score/T2/residual contributions, projection of new rows. |
+| `validation` | Permutation tests for R2Y and Q2 (p-values, SIMCA intercepts), CV-ANOVA, confusion matrices. |
+| `stats` | F, t, chi-squared and normal distributions and quantiles, incomplete beta/gamma, a seeded xoshiro256** generator. |
+| `linalg` | Small dense helpers: Jacobi eigen-decomposition, SVD, Gram-Schmidt, symmetric inverse. |
+| `io` | TSV/CSV tables with row and column names, text metadata, Matrix Market. |
 | `cv` | Segment assignment: interleaved (default, 7), contiguous, custom. |
 
 Models take unscaled data and store their scaler, so `predict`/`transform` take
-raw data too. Per-sample steps (log, normalisation, imputation) are applied by
-the caller.
+raw data too. Per-sample steps (log, normalisation, imputation, VST) are
+applied by the caller. Components follow a sign convention (largest loading
+positive for PCA), so CPU, sparse and GPU fits agree exactly.
+
+## Backends
+
+Every model is generic over `D: Data`. A model asks its data for a kernel for
+a given column scaler and only ever talks to the kernel, so dense, sparse and
+GPU data go through the same code, including cross-validation (which takes
+row subsets of the kernel) and diagnostics. `ImplicitKernel` keeps
+`E = (X - 1 m') S^-1 - sum_k t_k p_k'` implicit and updates residual sums of
+squares exactly as `ss += -2 p'E't + t't p'p`, so a GPU or sparse fit costs
+two matrix-vector products per NIPALS iteration. Missing values need the dense
+kernel.
+
+`tests/features.rs` checks that dense and sparse fits agree to 1e-8 for every
+model, CV result and diagnostic; `tests/gpu.rs` does the same for the GPU
+(`cargo test -p massrust-chemo --features cuda`; it skips without a device).
+
+## Command line
+
+`chemo pca|pls|opls|o2pls|vst` (feature `cli`, on by default) reads a TSV/CSV
+table (samples in rows) or a Matrix Market file and writes scores, loadings,
+weights, coefficients, VIP, S-plot columns, predictions, T2/DModX with
+outlier flags, confusion matrices and permutation results as TSV files.
+Responses come from a separate table matched by sample name; `--da` treats a
+column as classes.
 
 ## Validation against ropls
 
@@ -70,16 +108,45 @@ Where we deliberately differ from ropls:
 - PCA is always NIPALS; ropls uses SVD when nothing is missing. The results
   agree to 1e-6 or better in the tests.
 
-## Next steps
+## Validation against R DESeq2, OmicsPLS and multiblock
 
-Roughly in roadmap order:
+`tests/reference.rs` uses fixtures from `tests/reference/gen_reference.R`
+(R 4, DESeq2, OmicsPLS, multiblock, on synthetic data):
 
-1. Diagnostics: Hotelling T2 and its ellipse, DModX, S-plot, contributions,
-   score/loading export for plotting.
-2. Permutation tests for R2Y and Q2, and CV-ANOVA.
-3. PCA cross-validation (Q2X), for autofit like SIMCA.
-4. Variance stabilisation for counts (DESeq2-style VST) and sparse X, using
-   henriksson-lab/sparse-opls as inspiration.
-5. O2PLS, multiblock and hierarchical models, batch evolution models.
-6. A backend trait over the NIPALS kernels in `mat` (CPU with rayon; GPU behind
-   a feature flag).
+- Distributions (`pf`, `qf`, `pt`, `qt`, `pchisq`, `qchisq`, `pnorm`,
+  `qnorm`): 1e-9 relative (1e-7 for `qf`, where R itself is inexact in the
+  tails).
+- VST (median ratio and poscounts): size factors and base means exactly.
+  Per gene, our dispersion's Cox-Reid likelihood is at least DESeq2's (DESeq2
+  stops its line search early, so its estimates differ by 1-4% for some
+  genes). Given DESeq2's gene estimates, our trend fit matches its
+  coefficients to 1e-4, and our closed-form VST matches DESeq2's
+  `varianceStabilizingTransformation` given its coefficients. With our own
+  estimates the transform agrees within 0.05 (median ratio) and 0.4
+  (poscounts) log2 units. The poscounts difference is DESeq2's: for many
+  low-count genes its line search starts on the flat boundary and returns
+  the minimum dispersion although the likelihood has an interior maximum,
+  and those genes then drop out of its trend fit.
+- O2PLS against OmicsPLS `o2m` for four (joint, X-ortho, Y-ortho)
+  configurations: weights, scores, loadings, inner relations, R2 parts and
+  predictions to 1e-6 relative. OmicsPLS takes `n + max(nx, ny)` singular
+  vectors and removes orthogonal components as blocks; we do the same in the
+  default simultaneous algorithm.
+- MB-PLS against multiblock `mbpls`: super scores, block weights, block
+  scores (multiblock reports scores of undeflated blocks; we keep both
+  conventions) to 1e-6.
+
+## References
+
+- NIPALS PCA/PLS with missing data: Wold et al. 2001; Nelson, Taylor and
+  MacGregor 1996. SIMCA cross-validation: Wold 1978; Eriksson et al.,
+  Multi- and Megavariate Data Analysis.
+- OPLS: Trygg and Wold 2002; VIP4: Galindo-Prieto et al. 2014; S-plot:
+  Wiklund et al. 2008.
+- O2PLS: Trygg and Wold 2003; el Bouhaddani et al. 2018 (OmicsPLS).
+- Multiblock: Westerhuis, Kourti and MacGregor 1998.
+- Batch evolution: Wold et al. 1998.
+- CV-ANOVA: Eriksson, Trygg and Wold 2008. Permutation p-values: Phipson and
+  Smyth 2010.
+- VST: Anders and Huber 2010; Love, Huber and Anders 2014 (DESeq2).
+- PQN: Dieterle et al. 2006.

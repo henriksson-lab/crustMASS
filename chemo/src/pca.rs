@@ -1,6 +1,12 @@
-//! Principal component analysis by NIPALS, with missing values.
+//! Principal component analysis by NIPALS, with missing values, sparse or GPU
+//! data, and cross-validation.
 
-use crate::mat::{deflate, normalize, outer_sum_sq, x_w, xt_u_scaled, Mat, MissingScores};
+use rayon::prelude::*;
+
+use crate::cv::Folds;
+use crate::diagnostics::{LatentModel, Residuals};
+use crate::kernel::{Data, Kernel};
+use crate::mat::{dot, normalize, Mat, MissingScores};
 use crate::preprocess::{ColumnScaler, Scaling};
 use crate::{ChemoError, Result};
 
@@ -10,6 +16,14 @@ pub struct PcaOptions {
     /// [`Pca::fit`]).
     pub n_components: Option<usize>,
     pub scaling: Scaling,
+    /// Row segments for cross-validation; `None` skips it.
+    pub folds: Option<Folds>,
+    /// Number of interleaved variable groups left out together when
+    /// predicting held-out elements in cross-validation.
+    pub column_groups: usize,
+    /// Smallest Q2 for a component to count as significant in automatic
+    /// selection with cross-validation.
+    pub min_q2: f64,
     /// Convergence tolerance on the relative change of the scores.
     pub tol: f64,
     pub max_iter: usize,
@@ -22,6 +36,9 @@ impl Default for PcaOptions {
         PcaOptions {
             n_components: None,
             scaling: Scaling::UnitVariance,
+            folds: Some(Folds::default()),
+            column_groups: 7,
+            min_q2: 0.0,
             tol: 1e-12,
             max_iter: 10_000,
             missing: MissingScores::default(),
@@ -41,10 +58,16 @@ pub struct Pca {
     /// Fraction of the (scaled) sum of squares explained per component.
     pub r2x: Vec<f64>,
     pub r2x_cum: Vec<f64>,
+    /// Cross-validated fraction per component, `1 - PRESS_a / RSS_{a-1}`;
+    /// empty without cross-validation.
+    pub q2: Vec<f64>,
+    /// `1 - prod_a (1 - Q2_a)`.
+    pub q2_cum: Vec<f64>,
     /// NIPALS iterations per component.
     pub iterations: Vec<usize>,
     /// Sum of squares of the scaled training data.
     pub ss_x: f64,
+    pub residuals: Residuals,
     pub missing: MissingScores,
 }
 
@@ -52,20 +75,33 @@ pub struct Pca {
 pub const PCA_AUTO_MAX: usize = 10;
 
 impl Pca {
-    /// Fit a PCA model. `x` is unscaled; scaling follows `opts.scaling`.
+    /// Fit a PCA model. `x` is unscaled (dense with optional missing values,
+    /// sparse, or on a GPU); scaling follows `opts.scaling`.
     ///
-    /// With `n_components = None`, components are extracted (at most
-    /// [`PCA_AUTO_MAX`]) while each explains more variance than the average
-    /// variable does (the Kaiser rule generalised to any scaling: score
-    /// variance above total variance / number of variables).
-    pub fn fit(x: &Mat, opts: &PcaOptions) -> Result<Pca> {
+    /// With `n_components = None` (at most [`PCA_AUTO_MAX`] components):
+    /// with cross-validation, components are added while their Q2 exceeds
+    /// `opts.min_q2`; without, while each explains more variance than the
+    /// average variable (score variance above total variance / number of
+    /// variables).
+    ///
+    /// Cross-validation follows SIMCA: for each component, the full-model
+    /// residual matrix is split into row segments; a one-component model is
+    /// fitted without each segment, and each held-out element is predicted
+    /// from the other variables of its row (variables are left out in
+    /// `column_groups` interleaved groups).
+    pub fn fit<D: Data>(x: &D, opts: &PcaOptions) -> Result<Pca> {
+        Self::fit_with_scaler(x, ColumnScaler::fit_data(x, opts.scaling), opts)
+    }
+
+    /// Fit with a given column scaler instead of `opts.scaling` (used for
+    /// block-scaled multiblock models).
+    pub fn fit_with_scaler<D: Data>(x: &D, scaler: ColumnScaler, opts: &PcaOptions) -> Result<Pca> {
         let (n, p) = (x.nrows(), x.ncols());
         if n < 2 || p < 1 {
             return Err(ChemoError::Shape(format!("PCA needs at least 2 rows and 1 column, got {n} x {p}")));
         }
-        let scaler = ColumnScaler::fit(x, opts.scaling);
-        let xs = scaler.transform(x)?;
-        let ss_x = xs.sum_sq();
+        let k0 = x.kernel(&scaler, opts.missing)?;
+        let ss_x = k0.sum_sq();
         let max_rank = (n - 1).min(p);
         let (target, auto) = match opts.n_components {
             Some(a) if a == 0 || a > max_rank => {
@@ -74,40 +110,57 @@ impl Pca {
             Some(a) => (a, false),
             None => (PCA_AUTO_MAX.min(max_rank), true),
         };
+        let splits = match &opts.folds {
+            Some(f) => Some(f.splits(n)?),
+            None => None,
+        };
+        let groups = opts.column_groups.clamp(2, p.max(2));
         let mean_var = ss_x / (n - 1) as f64 / p as f64;
 
-        let mut e = xs;
-        let mut model = Pca {
-            scaler,
-            scores: Mat::empty(n),
-            loadings: Mat::empty(p),
-            variance: vec![],
-            r2x: vec![],
-            r2x_cum: vec![],
-            iterations: vec![],
-            ss_x,
-            missing: opts.missing,
-        };
+        let mut e = k0.clone();
+        let mut scores = Mat::empty(n);
+        let mut loadings = Mat::empty(p);
+        let (mut variance, mut r2x, mut q2, mut iterations) = (vec![], vec![], vec![], vec![]);
         for _ in 0..target {
-            let (t, pl, iter) = nipals_component(&e, opts.tol, opts.max_iter, opts.missing);
-            let var = t.iter().map(|v| v * v).sum::<f64>() / (n - 1) as f64;
-            if auto && var <= mean_var {
-                break;
+            let q = splits.as_ref().map(|s| 1.0 - pca_press(&e, s, groups, opts) / e.sum_sq());
+            let (t, pl, iter) = nipals_component(&e, opts.tol, opts.max_iter);
+            let var = dot(&t, &t) / (n - 1) as f64;
+            if auto {
+                let keep = match q {
+                    Some(q) => q > opts.min_q2,
+                    None => var > mean_var,
+                };
+                if !keep {
+                    break;
+                }
             }
-            let ss = outer_sum_sq(&e, &t, &pl);
-            deflate(&mut e, &t, &pl);
-            let r2 = ss / ss_x;
-            model.r2x_cum.push(model.r2x_cum.last().copied().unwrap_or(0.0) + r2);
-            model.r2x.push(r2);
-            model.variance.push(var);
-            model.iterations.push(iter);
-            model.scores.push_col(&t);
-            model.loadings.push_col(&pl);
+            r2x.push(e.outer_ss(&t, &pl) / ss_x);
+            e.deflate(&t, &pl);
+            if let Some(q) = q {
+                q2.push(q);
+            }
+            variance.push(var);
+            iterations.push(iter);
+            scores.push_col(&t);
+            loadings.push_col(&pl);
         }
-        if model.r2x.is_empty() {
+        if r2x.is_empty() {
             return Err(ChemoError::NoSignificantComponent);
         }
-        Ok(model)
+        Ok(Pca {
+            residuals: Residuals::from_kernels(&k0, &e),
+            scaler,
+            scores,
+            loadings,
+            variance,
+            r2x_cum: crate::pls::cumsum(&r2x),
+            r2x,
+            q2_cum: crate::pls::q2_cumulative(&q2),
+            q2,
+            iterations,
+            ss_x,
+            missing: opts.missing,
+        })
     }
 
     pub fn n_components(&self) -> usize {
@@ -115,41 +168,104 @@ impl Pca {
     }
 
     /// Scores of new (unscaled) observations. Missing values are allowed.
-    pub fn transform(&self, x: &Mat) -> Result<Mat> {
-        let mut e = self.scaler.transform(x)?;
-        let mut t = Mat::empty(x.nrows());
+    pub fn transform<D: Data>(&self, x: &D) -> Result<Mat> {
+        Ok(self.project(x)?.scores)
+    }
+}
+
+impl LatentModel for Pca {
+    fn x_scaler(&self) -> &ColumnScaler {
+        &self.scaler
+    }
+    fn all_scores(&self) -> Mat {
+        self.scores.clone()
+    }
+    fn projection_weights(&self) -> Mat {
+        // With deflation by t p' and unit, orthogonal p, T = X P.
+        self.loadings.clone()
+    }
+    fn residuals(&self) -> &Residuals {
+        &self.residuals
+    }
+    fn missing(&self) -> MissingScores {
+        self.missing
+    }
+    fn project_kernel<K: Kernel>(&self, mut k: K) -> (Mat, K) {
+        let mut t = Mat::empty(k.nrows());
         for a in 0..self.n_components() {
             let p = self.loadings.col(a);
-            let ta = x_w(&e, p, self.missing);
-            deflate(&mut e, &ta, p);
+            let ta = k.mul(p);
+            k.deflate(&ta, p);
             t.push_col(&ta);
         }
-        Ok(t)
+        (t, k)
     }
 }
 
 /// One NIPALS principal component of `e`: scores, unit loadings, iterations.
-pub(crate) fn nipals_component(e: &Mat, tol: f64, max_iter: usize, mode: MissingScores) -> (Vec<f64>, Vec<f64>, usize) {
+pub(crate) fn nipals_component<K: Kernel>(e: &K, tol: f64, max_iter: usize) -> (Vec<f64>, Vec<f64>, usize) {
     // Start from the column with the largest sum of squares.
-    let j0 = (0..e.ncols()).max_by(|&a, &b| col_ss(e, a).total_cmp(&col_ss(e, b))).unwrap_or(0);
-    let mut t: Vec<f64> = e.col(j0).iter().map(|v| if v.is_nan() { 0.0 } else { *v }).collect();
+    let css = e.col_sum_sq();
+    let j0 = (0..css.len()).max_by(|&a, &b| css[a].total_cmp(&css[b])).unwrap_or(0);
+    let mut unit = vec![0.0; e.ncols()];
+    unit[j0] = 1.0;
+    let mut t = e.mul(&unit);
     let mut p = vec![0.0; e.ncols()];
     let mut iter = 0;
     while iter < max_iter {
         iter += 1;
-        p = xt_u_scaled(e, &t);
+        p = e.tmul_scaled(&t);
         normalize(&mut p);
-        let t_new = x_w(e, &p, mode);
+        let t_new = e.mul(&p);
         let diff: f64 = t_new.iter().zip(&t).map(|(a, b)| (a - b) * (a - b)).sum();
-        let tt: f64 = t_new.iter().map(|v| v * v).sum();
+        let tt: f64 = dot(&t_new, &t_new);
         t = t_new;
         if diff <= tol * tol * tt.max(f64::MIN_POSITIVE) {
             break;
         }
     }
+    // Sign convention: the largest-magnitude loading is positive.
+    if crate::linalg::sign_flip(&p) {
+        p.iter_mut().for_each(|v| *v = -*v);
+        t.iter_mut().for_each(|v| *v = -*v);
+    }
     (t, p, iter)
 }
 
-fn col_ss(e: &Mat, j: usize) -> f64 {
-    e.col(j).iter().filter(|v| !v.is_nan()).map(|v| v * v).sum()
+/// PRESS of one new component of `e` (see [`Pca::fit`]).
+fn pca_press<K: Kernel>(e: &K, splits: &[(Vec<usize>, Vec<usize>)], groups: usize, opts: &PcaOptions) -> f64 {
+    let p = e.ncols();
+    let group_of: Vec<usize> = (0..p).map(|j| j % groups).collect();
+    splits
+        .par_iter()
+        .map(|(train, test)| {
+            let (_, pl, _) = nipals_component(&e.select_rows(train), opts.tol, opts.max_iter);
+            let xt = e.dense_rows(test);
+            let mut press = 0.0;
+            for i in 0..xt.nrows() {
+                // Per group: sums over observed j of p_j x_j and p_j^2.
+                let mut px = vec![0.0; groups];
+                let mut pp = vec![0.0; groups];
+                for j in 0..p {
+                    let v = xt.get(i, j);
+                    if !v.is_nan() {
+                        px[group_of[j]] += pl[j] * v;
+                        pp[group_of[j]] += pl[j] * pl[j];
+                    }
+                }
+                let (spx, spp): (f64, f64) = (px.iter().sum(), pp.iter().sum());
+                for j in 0..p {
+                    let v = xt.get(i, j);
+                    if v.is_nan() {
+                        continue;
+                    }
+                    let g = group_of[j];
+                    let den = spp - pp[g];
+                    let t = if den > 1e-12 { (spx - px[g]) / den } else { 0.0 };
+                    press += (v - t * pl[j]).powi(2);
+                }
+            }
+            press
+        })
+        .sum()
 }
