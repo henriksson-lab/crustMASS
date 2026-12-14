@@ -5,5 +5,10 @@
 # name	native	reference	options
 thermo_small	mzdata/test/data/small.RAW	mzdata/test/data/small.mzML	
 # SCIEX: ProteoWizard test files, references made with the pwiz Docker image
-# (msconvert, vendor library). Isolation width is not decoded yet.
-sciex_qstar_dda	sciex/pwiz/201208-378803.wiff	sciex/ref/profile/201208-378803-ABRR-AUG-1.mzML	--skip isolation
+# (msconvert, vendor library), and PRIDE runs (PXD084067, PXD015129,
+# PXD075041, PXD078479) converted the same way.
+sciex_qstar_dda	sciex/pwiz/201208-378803.wiff	sciex/ref/profile/201208-378803-ABRR-AUG-1.mzML	
+sciex_tripletof6600_dda	sciex/pride/PXD084067/240508_2404S12_C2.wiff	sciex/ref/pride/PXD084067/240508_2404S12_C2_wiff/240508_2404S12_C2.mzML	
+sciex_tripletof5600_dda	sciex/pride/PXD015129/naive_esp_f28.wiff	sciex/ref/pride/PXD015129/naive_esp_f28_wiff/naive_esp_f28-Wang 20140226 S 37.mzML	
+sciex_zenotof7600_swath	sciex/pride/PXD075041/230203_plasmaE.coli_5min_HA_14.wiff	sciex/ref/pride/PXD075041/230203_plasmaE_coli_5min_HA_14_wiff/230203_plasmaE.coli_5min_HA_14-500ngplasma_E.coli_5min.mzML	
+sciex_zenotof7600_ead	sciex/pride/PXD078479/Trufonigra_V_RAT.wiff	sciex/ref/pride/PXD078479/Trufonigra_V_RAT_wiff/SN_250129_Trufonigra_V_RAT_1-15.mzML	
