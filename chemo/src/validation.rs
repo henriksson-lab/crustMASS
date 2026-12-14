@@ -195,11 +195,12 @@ impl Pls {
 }
 
 impl Opls {
-    /// CV-ANOVA; needs a model fitted with cross-validation.
-    pub fn cv_anova(&self, y: &[f64]) -> Result<CvAnova> {
+    /// CV-ANOVA per Y column (for OPLS-DA, per dummy column); needs a model
+    /// fitted with cross-validation.
+    pub fn cv_anova(&self, y: &Mat) -> Result<Vec<CvAnova>> {
         let cv =
             self.cv_predictions.as_ref().ok_or_else(|| ChemoError::Param("model has no cross-validation".into()))?;
-        cv_anova(y, cv, 1 + self.n_ortho())
+        (0..y.ncols()).map(|k| cv_anova(y.col(k), cv.col(k), self.n_pred() + self.n_ortho())).collect()
     }
 }
 

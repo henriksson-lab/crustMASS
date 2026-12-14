@@ -34,7 +34,7 @@ fn opls_fit_equals_pls_with_same_number_of_components() {
         )
         .unwrap();
         let (fo, fp) = (o.fitted(), p.fitted().unwrap());
-        for (i, v) in fo.iter().enumerate() {
+        for (i, v) in fo.col(0).iter().enumerate() {
             assert!((v - fp.get(i, 0)).abs() < 1e-8, "k={k} i={i}");
         }
         assert!((o.r2y - p.r2y_cum[k]).abs() < 1e-10);
@@ -51,7 +51,7 @@ fn predictions_on_new_rows() {
     let yt: Vec<f64> = train.iter().map(|&i| y[i]).collect();
     let o = Opls::fit(&xt, &yt, &OplsOptions { n_ortho: Some(1), ..Default::default() }).unwrap();
     let pred = o.predict(&x.select_rows(&test)).unwrap();
-    let rmsep = (test.iter().zip(&pred).map(|(&i, p)| (y[i] - p).powi(2)).sum::<f64>() / 10.0).sqrt();
+    let rmsep = (test.iter().zip(pred.col(0)).map(|(&i, p)| (y[i] - p).powi(2)).sum::<f64>() / 10.0).sqrt();
     assert!(rmsep < 0.1, "RMSEP {rmsep}");
     assert!(o.q2.unwrap() > 0.9);
     assert_eq!(o.q2_by_ortho.len(), 2);

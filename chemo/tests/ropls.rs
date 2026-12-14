@@ -300,15 +300,15 @@ fn run_opls(name: &str) -> Opls {
     let r2x = vec(&mdf["R2X"]);
     assert_eq!(m.n_ortho(), num(&fx["summary"]["ort"]) as usize, "number of orthogonal components");
     check_scaler(&fx, &m.x_scaler);
-    close_cols("scores", &Mat::from_column(&m.scores), &mat(&fx["scores"]), TOL);
-    close_cols("loadings", &Mat::from_column(&m.loadings), &mat(&fx["loadings"]), TOL);
-    close_cols("weights", &Mat::from_column(&m.weights), &mat(&fx["weights"]), TOL);
+    close_cols("scores", &m.scores, &mat(&fx["scores"]), TOL);
+    close_cols("loadings", &m.loadings, &mat(&fx["loadings"]), TOL);
+    close_cols("weights", &m.weights, &mat(&fx["weights"]), TOL);
     close_cols("orthoScores", &m.ortho_scores, &mat(&fx["orthoScores"]), TOL);
     close_cols("orthoLoadings", &m.ortho_loadings, &mat(&fx["orthoLoadings"]), TOL);
     close_cols("orthoWeights", &m.ortho_weights, &mat(&fx["orthoWeights"]), TOL);
-    close_cols("u", &Mat::from_column(&m.y_scores), &mat(&fx["u"]), TOL);
-    close_vec("c", &[m.y_weight.abs()], &[mat(&fx["c"]).get(0, 0).abs()], TOL);
-    close_abs("R2X pred", &[m.r2x_pred], &r2x[..1], ROUND_TOL);
+    close_cols("u", &m.y_scores, &mat(&fx["u"]), TOL);
+    close_vec("c", &[m.y_weights.get(0, 0).abs()], &[mat(&fx["c"]).get(0, 0).abs()], TOL);
+    close_abs("R2X pred", &m.r2x_pred, &r2x[..1], ROUND_TOL);
     close_abs("R2X ortho", &m.r2x_ortho, &r2x[1..1 + m.n_ortho()], ROUND_TOL);
     close_vec("VIP pred", &m.vip_pred, &vec(&fx["vip"]), TOL);
     close_vec("VIP ortho", &m.vip_ortho, &vec(&fx["orthoVip"]), TOL);
@@ -317,9 +317,9 @@ fn run_opls(name: &str) -> Opls {
     close_abs("R2Y(cum)", &[m.r2y], &[num(&s["R2Y(cum)"])], ROUND_TOL);
     close_abs("Q2(cum)", &[m.q2.unwrap()], &[num(&s["Q2(cum)"])], ROUND_TOL);
     if labels.is_none() {
-        close_signif("RMSEE", m.rmsee(y.col(0)).unwrap(), num(&s["RMSEE"]));
-        close_vec("fitted", &m.fitted(), mat(&fx["yPredTrain"]).col(0), TOL);
-        close_vec("predict", &m.predict(&x).unwrap(), &m.fitted(), 1e-9);
+        close_signif("RMSEE", m.rmsee(&y).unwrap()[0], num(&s["RMSEE"]));
+        close_vec("fitted", m.fitted().col(0), mat(&fx["yPredTrain"]).col(0), TOL);
+        close_vec("predict", m.predict(&x).unwrap().col(0), m.fitted().col(0), 1e-9);
     }
     check_diagnostics(&fx, &m);
     m

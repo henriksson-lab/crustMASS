@@ -1,13 +1,22 @@
-//! OPLS and OPLS-DA (Trygg and Wold 2002) for a single response, with one
-//! predictive component and any number of orthogonal components.
+//! OPLS and OPLS-DA (Trygg and Wold 2002): predictive components and
+//! orthogonal components, for one or several responses and for two or more
+//! classes.
+//!
+//! Each orthogonal component is found from a PLS component of the current
+//! residual matrix `E`: its loading `p`, with the span of `E'Y` removed,
+//! gives the orthogonal weight `w_o`, so the orthogonal scores are
+//! uncorrelated with every response. With a single response this is the
+//! usual `w_o = p - (w'p) w`. The predictive part is a PLS model with
+//! `n_pred` components on the filtered matrix.
 
 use rayon::prelude::*;
 
 use crate::cv::Folds;
 use crate::diagnostics::{LatentModel, Residuals};
 use crate::kernel::{Data, Kernel};
+use crate::linalg::sym_eigen;
 use crate::mat::{dot, normalize, Mat, MissingScores};
-use crate::pls::{self, dummy_y, dummy_y_ordered};
+use crate::pls::{self, deflate_y, dummy_y, dummy_y_ordered, pls_component, Component};
 use crate::preprocess::{ColumnScaler, Scaling};
 use crate::{ChemoError, Result};
 
@@ -17,12 +26,16 @@ pub const OPLS_AUTO_MAX_ORTHO: usize = 9;
 #[derive(Clone, Debug)]
 pub struct OplsOptions {
     /// Number of orthogonal components; `None` selects it automatically as
-    /// R ropls does: the predictive component must pass the PLS rule (see
+    /// R ropls does: the predictive components must pass the PLS rule (see
     /// [`crate::Pls::fit`]), then orthogonal components are added (at most
     /// [`OPLS_AUTO_MAX_ORTHO`]) while each raises the cross-validated Q2 and
-    /// R2Y by at least 0.01. Without a significant orthogonal component the
-    /// fit fails with [`ChemoError::NoSignificantComponent`].
+    /// R2Y by at least 0.01 (pooled over responses). Without a significant
+    /// orthogonal component the fit fails with
+    /// [`ChemoError::NoSignificantComponent`].
     pub n_ortho: Option<usize>,
+    /// Number of predictive components; `None` takes the rank of Y: 1 for a
+    /// single response or two classes, `G - 1` for `G` classes.
+    pub n_pred: Option<usize>,
     pub scaling: Scaling,
     pub y_scaling: Scaling,
     /// Cross-validation segments; `None` skips cross-validation (not allowed
@@ -38,6 +51,7 @@ impl Default for OplsOptions {
     fn default() -> Self {
         OplsOptions {
             n_ortho: None,
+            n_pred: None,
             scaling: Scaling::UnitVariance,
             y_scaling: Scaling::UnitVariance,
             folds: Some(Folds::default()),
@@ -48,43 +62,45 @@ impl Default for OplsOptions {
     }
 }
 
-/// A fitted OPLS model. Vectors and matrices refer to the scaled data.
+/// A fitted OPLS model. Vectors and matrices refer to the scaled data; `A`
+/// is the number of predictive components, `K` of orthogonal ones and `m`
+/// of responses.
 #[derive(Clone, Debug)]
 pub struct Opls {
     pub x_scaler: ColumnScaler,
     pub y_scaler: ColumnScaler,
-    /// Predictive score `t` (n).
-    pub scores: Vec<f64>,
-    /// Predictive loading `p` (p).
-    pub loadings: Vec<f64>,
-    /// Predictive weight `w` (p), unit norm.
-    pub weights: Vec<f64>,
-    /// Y weight `c`.
-    pub y_weight: f64,
-    /// Y score `u = y / c` (n).
-    pub y_scores: Vec<f64>,
+    /// Predictive scores `T` (`n x A`).
+    pub scores: Mat,
+    /// Predictive loadings `P` (`p x A`).
+    pub loadings: Mat,
+    /// Predictive weights `W` (`p x A`), unit norm, for the filtered matrix.
+    pub weights: Mat,
+    /// Y weights `C` (`m x A`).
+    pub y_weights: Mat,
+    /// Y scores `U` (`n x A`); `u = y / c` for a single response.
+    pub y_scores: Mat,
     /// Orthogonal scores `T_o` (`n x K`).
     pub ortho_scores: Mat,
     /// Orthogonal loadings `P_o` (`p x K`).
     pub ortho_loadings: Mat,
     /// Orthogonal weights `W_o` (`p x K`), unit norm.
     pub ortho_weights: Mat,
-    /// Fraction of the X sum of squares in the predictive component.
-    pub r2x_pred: f64,
+    /// Fraction of the X sum of squares in each predictive component.
+    pub r2x_pred: Vec<f64>,
     /// Fraction of the X sum of squares in each orthogonal component.
     pub r2x_ortho: Vec<f64>,
-    /// R2Y of the model (scaled y).
+    /// R2Y of the model (scaled Y, pooled over responses).
     pub r2y: f64,
-    /// Cross-validated Q2 of the model, `1 - PRESS / SS(y)`; `None` without
-    /// cross-validation.
+    /// Cross-validated Q2 of the model, `1 - PRESS / SS(Y)` (scaled Y,
+    /// pooled); `None` without cross-validation.
     pub q2: Option<f64>,
     /// Q2 of the models with `0..=K` orthogonal components (index = number of
     /// orthogonal components); empty without cross-validation.
     pub q2_by_ortho: Vec<f64>,
-    /// Cross-validated predictions of y (original units); `None` without
-    /// cross-validation.
-    pub cv_predictions: Option<Vec<f64>>,
-    /// Variable importance for the predictive component (VIP4,p of
+    /// Cross-validated predictions of Y (`n x m`, original units); `None`
+    /// without cross-validation.
+    pub cv_predictions: Option<Mat>,
+    /// Variable importance for the predictive components (VIP4,p of
     /// Galindo-Prieto, Eriksson and Trygg 2014).
     pub vip_pred: Vec<f64>,
     /// Variable importance for the orthogonal components (VIP4,o); empty
@@ -98,44 +114,82 @@ pub struct Opls {
 
 #[derive(Clone)]
 pub(crate) struct Core<K> {
-    pub t: Vec<f64>,
-    pub p: Vec<f64>,
-    pub w: Vec<f64>,
-    pub c: f64,
     /// `(w_o, t_o, p_o)` per orthogonal component.
     pub ortho: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)>,
-    pub r2x_pred_ss: f64,
     pub r2x_ortho_ss: Vec<f64>,
-    /// `(w, c)` of the models with `0..=K` orthogonal components.
-    pub stages: Vec<(Vec<f64>, f64)>,
-    /// Residual kernel after the predictive component.
+    /// Predictive components of the models with `0..=K` orthogonal
+    /// components; the last is the model's.
+    pub stages: Vec<Vec<Component>>,
+    pub r2x_pred_ss: Vec<f64>,
+    /// Residual kernel after all components.
     pub e: K,
 }
 
-/// OPLS on a scaled kernel and scaled `y`.
-pub(crate) fn opls_core<K: Kernel>(k0: &K, y: &[f64], n_ortho: usize) -> Core<K> {
+/// `n_pred` PLS components of `e` and `y`; returns them, their X sums of
+/// squares and the deflated kernel.
+fn predictive<K: Kernel>(e: &K, y: &Mat, n_pred: usize, tol: f64, max_iter: usize) -> (Vec<Component>, Vec<f64>, K) {
+    let mut e = e.clone();
+    let mut f = y.clone();
+    let mut comps = vec![];
+    let mut ss = vec![];
+    for _ in 0..n_pred {
+        let c = pls_component(&e, &f, tol, max_iter);
+        ss.push(e.outer_ss(&c.t, &c.p));
+        e.deflate(&c.t, &c.p);
+        deflate_y(&mut f, &c.t, &c.c);
+        comps.push(c);
+    }
+    (comps, ss, e)
+}
+
+/// Orthonormal basis of the span of `E'y_k` over the columns of `y`.
+fn response_basis<K: Kernel>(e: &K, y: &Mat) -> Vec<Vec<f64>> {
+    let mut basis: Vec<Vec<f64>> = vec![];
+    for k in 0..y.ncols() {
+        let mut v = e.tmul_scaled(y.col(k));
+        let n0 = dot(&v, &v).sqrt();
+        for _pass in 0..2 {
+            for b in &basis {
+                let c = dot(b, &v);
+                v.iter_mut().zip(b).for_each(|(a, bj)| *a -= c * bj);
+            }
+        }
+        let nv = dot(&v, &v).sqrt();
+        if nv > 1e-10 * n0.max(f64::MIN_POSITIVE) {
+            v.iter_mut().for_each(|a| *a /= nv);
+            basis.push(v);
+        }
+    }
+    basis
+}
+
+/// OPLS on a scaled kernel and scaled, complete `y`.
+pub(crate) fn opls_core<K: Kernel>(
+    k0: &K,
+    y: &Mat,
+    n_pred: usize,
+    n_ortho: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Core<K> {
     let mut e = k0.clone();
     let mut ortho = vec![];
     let mut r2x_ortho_ss = vec![];
     let mut stages = vec![];
-    let predictive = |e: &K| {
-        let mut w = e.tmul_scaled(y);
-        normalize(&mut w);
-        let t = e.mul(&w);
-        let c = dot(y, &t) / dot(&t, &t);
-        (w, t, c)
-    };
     loop {
-        let (w, t, c) = predictive(&e);
-        stages.push((w.clone(), c));
-        let p = e.tmul_scaled(&t);
+        let (comps, ss, e_pred) = predictive(&e, y, n_pred, tol, max_iter);
         if ortho.len() == n_ortho {
-            let r2x_pred_ss = e.outer_ss(&t, &p);
-            e.deflate(&t, &p);
-            return Core { t, p, w, c, ortho, r2x_pred_ss, r2x_ortho_ss, stages, e };
+            stages.push(comps);
+            return Core { ortho, r2x_ortho_ss, stages, r2x_pred_ss: ss, e: e_pred };
         }
-        let wp = dot(&w, &p);
-        let mut wo: Vec<f64> = p.iter().zip(&w).map(|(pj, wj)| pj - wp * wj).collect();
+        // The loading of the first PLS component, without the part along E'Y.
+        let pls1 = if n_pred > 0 { comps[0].p.clone() } else { pls_component(&e, y, tol, max_iter).p };
+        stages.push(comps);
+        let mut wo = pls1;
+        for b in response_basis(&e, y) {
+            let c = dot(&b, &wo);
+            wo.iter_mut().zip(&b).for_each(|(a, bj)| *a -= c * bj);
+        }
         normalize(&mut wo);
         let to = e.mul(&wo);
         let po = e.tmul_scaled(&to);
@@ -145,28 +199,82 @@ pub(crate) fn opls_core<K: Kernel>(k0: &K, y: &[f64], n_ortho: usize) -> Core<K>
     }
 }
 
+/// Predictions (scaled units) from predictive components applied to `e`.
+fn predict_comps<K: Kernel>(e: &K, comps: &[Component], m: usize) -> Mat {
+    let mut e = e.clone();
+    let mut yp = Mat::zeros(e.nrows(), m);
+    for c in comps {
+        let t = e.mul(&c.w);
+        for k in 0..m {
+            yp.col_mut(k).iter_mut().zip(&t).for_each(|(v, ti)| *v += ti * c.c[k]);
+        }
+        e.deflate(&t, &c.p);
+    }
+    yp
+}
+
+/// Numerical rank of a (scaled, complete) Y.
+fn y_rank(y: &Mat) -> usize {
+    let (vals, _) = sym_eigen(&y.transpose().matmul(y));
+    let top = vals.iter().cloned().fold(0.0, f64::max);
+    vals.iter().filter(|&&v| v > 1e-10 * top).count()
+}
+
+fn ss(m: &Mat) -> f64 {
+    m.as_slice().iter().map(|v| v * v).sum()
+}
+
+fn sub_ss(a: &Mat, b: &Mat) -> f64 {
+    a.as_slice().iter().zip(b.as_slice()).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+fn fitted_scaled(comps: &[Component], n: usize, m: usize) -> Mat {
+    let mut yp = Mat::zeros(n, m);
+    for c in comps {
+        for k in 0..m {
+            yp.col_mut(k).iter_mut().zip(&c.t).for_each(|(v, ti)| *v += ti * c.c[k]);
+        }
+    }
+    yp
+}
+
 impl Opls {
     /// Fit OPLS of a single response `y` on `x` (unscaled; dense with
     /// optional missing values, sparse, or on a GPU).
     pub fn fit<D: Data>(x: &D, y: &[f64], opts: &OplsOptions) -> Result<Opls> {
+        Self::fit_multi(x, &Mat::from_column(y), opts)
+    }
+
+    /// Fit OPLS of several responses (the columns of `y`).
+    pub fn fit_multi<D: Data>(x: &D, y: &Mat, opts: &OplsOptions) -> Result<Opls> {
         let (n, p) = (x.nrows(), x.ncols());
-        if y.len() != n {
-            return Err(ChemoError::Shape(format!("X has {n} rows but y has {}", y.len())));
+        if y.nrows() != n {
+            return Err(ChemoError::Shape(format!("X has {n} rows but Y has {}", y.nrows())));
         }
-        if y.iter().any(|v| v.is_nan()) {
-            return Err(ChemoError::Param("y must not have missing values".into()));
+        if y.ncols() == 0 {
+            return Err(ChemoError::Shape("Y has no columns".into()));
+        }
+        if y.has_missing() {
+            return Err(ChemoError::Param("Y must not have missing values".into()));
         }
         if n < 3 || p < 1 {
             return Err(ChemoError::Shape(format!("OPLS needs at least 3 rows and 1 column, got {n} x {p}")));
         }
-        let ym = Mat::from_column(y);
         let max_rank = (n - 1).min(p);
         let x_scaler = ColumnScaler::fit_data(x, opts.scaling);
-        let y_scaler = ColumnScaler::fit(&ym, opts.y_scaling);
+        let y_scaler = ColumnScaler::fit(y, opts.y_scaling);
         let k0 = x.kernel(&x_scaler, opts.missing)?;
-        let ys: Vec<f64> = y_scaler.transform(&ym)?.col(0).to_vec();
+        let ys = y_scaler.transform(y)?;
+        let m = ys.ncols();
         let ss_x = k0.sum_sq();
-        let ss_y = dot(&ys, &ys);
+        let ss_y = ss(&ys);
+        if ss_y <= 0.0 {
+            return Err(ChemoError::Param("Y has no variance".into()));
+        }
+        let n_pred = opts.n_pred.unwrap_or_else(|| y_rank(&ys));
+        if n_pred == 0 || n_pred > max_rank {
+            return Err(ChemoError::Param(format!("n_pred must be between 1 and {max_rank}")));
+        }
 
         let n_ortho = match opts.n_ortho {
             Some(k) => k,
@@ -175,21 +283,22 @@ impl Opls {
                     .folds
                     .as_ref()
                     .ok_or_else(|| ChemoError::Param("automatic component selection needs cross-validation".into()))?;
-                auto_ortho(&k0, &ys, folds, max_rank.saturating_sub(1).min(OPLS_AUTO_MAX_ORTHO))?
+                let max_ortho = (max_rank - n_pred).min(OPLS_AUTO_MAX_ORTHO);
+                auto_ortho(&k0, &ys, n_pred, folds, max_ortho, opts)?
             }
         };
-        if n_ortho + 1 > max_rank {
-            return Err(ChemoError::Param(format!("1 + n_ortho must be <= {max_rank}")));
+        if n_ortho + n_pred > max_rank {
+            return Err(ChemoError::Param(format!("n_pred + n_ortho must be <= {max_rank}")));
         }
 
-        let core = opls_core(&k0, &ys, n_ortho);
-        let resid: f64 = ys.iter().zip(&core.t).map(|(yi, ti)| (yi - ti * core.c).powi(2)).sum();
+        let core = opls_core(&k0, &ys, n_pred, n_ortho, opts.tol, opts.max_iter);
+        let comps = core.stages.last().expect("final stage");
+        let fit = fitted_scaled(comps, n, m);
 
         let (q2_by_ortho, cv_predictions) = match &opts.folds {
             Some(f) => {
-                let (press, pred) = cv_press(&k0, &ys, n_ortho, f)?;
-                let pred = y_scaler.inverse_transform(&Mat::from_column(&pred))?.col(0).to_vec();
-                (press.iter().map(|pr| 1.0 - pr / ss_y).collect(), Some(pred))
+                let (press, pred) = cv_press(&k0, &ys, n_pred, n_ortho, f, opts)?;
+                (press.iter().map(|pr| 1.0 - pr / ss_y).collect(), Some(y_scaler.inverse_transform(&pred)?))
             }
             None => (vec![], None),
         };
@@ -202,24 +311,35 @@ impl Opls {
             ortho_scores.push_col(to);
             ortho_loadings.push_col(po);
         }
-        let (vip_pred, vip_ortho) = vip4(&core.p, &ortho_loadings, &core.r2x_ortho_ss);
+        let (mut scores, mut loadings, mut weights, mut y_weights, mut y_scores) =
+            (Mat::empty(n), Mat::empty(p), Mat::empty(p), Mat::empty(m), Mat::empty(n));
+        let mut ssy_pred = vec![];
+        for c in comps {
+            scores.push_col(&c.t);
+            loadings.push_col(&c.p);
+            weights.push_col(&c.w);
+            y_weights.push_col(&c.c);
+            y_scores.push_col(&c.u);
+            ssy_pred.push(dot(&c.t, &c.t) * dot(&c.c, &c.c));
+        }
+        let (vip_pred, vip_ortho) = vip4(&loadings, &core.r2x_pred_ss, &ssy_pred, &ortho_loadings, &core.r2x_ortho_ss);
         Ok(Opls {
             residuals: Residuals::from_kernels(&k0, &core.e),
             vip_pred,
             vip_ortho,
             x_scaler,
             y_scaler,
-            y_scores: ys.iter().map(|v| v / core.c).collect(),
-            scores: core.t,
-            loadings: core.p,
-            weights: core.w,
-            y_weight: core.c,
+            scores,
+            loadings,
+            weights,
+            y_weights,
+            y_scores,
             ortho_scores,
             ortho_loadings,
             ortho_weights,
-            r2x_pred: core.r2x_pred_ss / ss_x,
+            r2x_pred: core.r2x_pred_ss.iter().map(|s| s / ss_x).collect(),
             r2x_ortho: core.r2x_ortho_ss.iter().map(|s| s / ss_x).collect(),
-            r2y: 1.0 - resid / ss_y,
+            r2y: 1.0 - sub_ss(&ys, &fit) / ss_y,
             q2: q2_by_ortho.last().copied(),
             q2_by_ortho,
             cv_predictions,
@@ -228,15 +348,17 @@ impl Opls {
         })
     }
 
-    /// OPLS-DA for two classes; `labels` gives the class of each observation.
-    /// Classes are sorted and y is 1 for the second class, 0 for the first.
+    /// OPLS-DA; `labels` gives the class of each observation. Classes are
+    /// sorted. With two classes y is a single column, 1 for the second class
+    /// (as R ropls); with `G > 2` classes Y has one indicator column per
+    /// class and the model `G - 1` predictive components by default.
     pub fn fit_da<D: Data, S: AsRef<str>>(x: &D, labels: &[S], opts: &OplsOptions) -> Result<Opls> {
         let (y, classes) = dummy_y(labels)?;
         Self::fit_dummy(x, y, classes, opts)
     }
 
-    /// OPLS-DA with the two classes in the given order: y is 1 for
-    /// `classes[1]` (as for the levels of an R factor).
+    /// OPLS-DA with the classes in the given order: with two classes, y is 1
+    /// for `classes[1]` (as for the levels of an R factor).
     pub fn fit_da_ordered<D: Data, S: AsRef<str>, C: AsRef<str>>(
         x: &D,
         labels: &[S],
@@ -248,12 +370,13 @@ impl Opls {
     }
 
     fn fit_dummy<D: Data>(x: &D, y: Mat, classes: Vec<String>, opts: &OplsOptions) -> Result<Opls> {
-        if classes.len() != 2 {
-            return Err(ChemoError::Param(format!("OPLS-DA needs exactly two classes, got {}", classes.len())));
-        }
-        let mut m = Self::fit(x, y.col(0), opts)?;
+        let mut m = Self::fit_multi(x, &y, opts)?;
         m.classes = Some(classes);
         Ok(m)
+    }
+
+    pub fn n_pred(&self) -> usize {
+        self.scores.ncols()
     }
 
     pub fn n_ortho(&self) -> usize {
@@ -262,89 +385,101 @@ impl Opls {
 
     /// Cumulative R2X of predictive and orthogonal components.
     pub fn r2x_total(&self) -> f64 {
-        self.r2x_pred + self.r2x_ortho.iter().sum::<f64>()
+        self.r2x_pred.iter().sum::<f64>() + self.r2x_ortho.iter().sum::<f64>()
     }
 
     /// Predictive and orthogonal scores of new (unscaled) observations.
-    pub fn transform<D: Data>(&self, x: &D) -> Result<(Vec<f64>, Mat)> {
+    pub fn transform<D: Data>(&self, x: &D) -> Result<(Mat, Mat)> {
         let s = self.project(x)?.scores;
-        let mut to = Mat::empty(s.nrows());
-        for k in 0..self.n_ortho() {
-            to.push_col(s.col(1 + k));
-        }
-        Ok((s.col(0).to_vec(), to))
+        let a = self.n_pred();
+        let pick = |r: std::ops::Range<usize>| {
+            let mut m = Mat::empty(s.nrows());
+            for k in r {
+                m.push_col(s.col(k));
+            }
+            m
+        };
+        Ok((pick(0..a), pick(a..a + self.n_ortho())))
     }
 
-    /// Predicted y in original units.
-    pub fn predict<D: Data>(&self, x: &D) -> Result<Vec<f64>> {
+    fn unscale(&self, t: &Mat) -> Result<Mat> {
+        let ys = t.matmul(&self.y_weights.transpose());
+        self.y_scaler.inverse_transform(&ys)
+    }
+
+    /// Predicted Y in original units (`n x m`).
+    pub fn predict<D: Data>(&self, x: &D) -> Result<Mat> {
         let (t, _) = self.transform(x)?;
-        let ys = Mat::from_column(&t.iter().map(|v| v * self.y_weight).collect::<Vec<_>>());
-        Ok(self.y_scaler.inverse_transform(&ys)?.col(0).to_vec())
+        self.unscale(&t)
     }
 
-    /// Fitted y for the training data, in original units.
-    pub fn fitted(&self) -> Vec<f64> {
-        let ys = Mat::from_column(&self.scores.iter().map(|v| v * self.y_weight).collect::<Vec<_>>());
-        self.y_scaler.inverse_transform(&ys).expect("one column").col(0).to_vec()
+    /// Fitted Y for the training data, in original units.
+    pub fn fitted(&self) -> Mat {
+        self.unscale(&self.scores).expect("consistent shapes")
     }
 
-    /// Root mean square error of estimation, `sqrt(SS(y - y_fit) / (n - 1 - A))`
-    /// with `A = 1 + n_ortho`.
-    pub fn rmsee(&self, y: &[f64]) -> Result<f64> {
-        let fit = Mat::from_column(&self.fitted());
-        Ok(pls::rmsee(&Mat::from_column(y), &fit, 1 + self.n_ortho())?[0])
+    /// Root mean square error of estimation per response,
+    /// `sqrt(SS(y - y_fit) / (n - 1 - A))` with `A = n_pred + n_ortho`.
+    pub fn rmsee(&self, y: &Mat) -> Result<Vec<f64>> {
+        pls::rmsee(y, &self.fitted(), self.n_pred() + self.n_ortho())
     }
 
-    /// Root mean square error of cross-validation, `sqrt(PRESS / n)`.
-    pub fn rmsecv(&self, y: &[f64]) -> Option<f64> {
+    /// Root mean square error of cross-validation per response,
+    /// `sqrt(PRESS / n)`.
+    pub fn rmsecv(&self, y: &Mat) -> Option<Vec<f64>> {
         let cv = self.cv_predictions.as_ref()?;
-        Some((y.iter().zip(cv).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / y.len() as f64).sqrt())
+        let n = y.nrows() as f64;
+        Some(
+            (0..y.ncols())
+                .map(|k| (y.col(k).iter().zip(cv.col(k)).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / n).sqrt())
+                .collect(),
+        )
     }
 
-    /// Regression coefficients for unscaled data, `y = b0 + x'b`.
-    pub fn coefficients_original(&self) -> (f64, Vec<f64>) {
-        // y_s = t c = x_s' r_pred c, with r_pred the projection weight of t.
+    /// Regression coefficients for unscaled data, `y_k = b0_k + x'b_k`.
+    pub fn coefficients_original(&self) -> (Vec<f64>, Mat) {
+        // Y_s = T C' = X_s R_pred C', with R_pred the projection weights of T.
         let r = self.projection_weights();
-        let b = Mat::from_column(&r.col(0).iter().map(|v| v * self.y_weight).collect::<Vec<_>>());
-        let (b0, bo) = pls::original_coefficients(&b, &self.x_scaler, &self.y_scaler);
-        (b0[0], bo.col(0).to_vec())
+        let mut rp = Mat::empty(r.nrows());
+        for a in 0..self.n_pred() {
+            rp.push_col(r.col(a));
+        }
+        let b = rp.matmul(&self.y_weights.transpose());
+        pls::original_coefficients(&b, &self.x_scaler, &self.y_scaler)
     }
 
-    /// Predicted class (OPLS-DA only): the second class when the predicted y
-    /// exceeds 0.5.
+    /// Predicted class (OPLS-DA only): with two classes, the second when the
+    /// predicted y exceeds 0.5; otherwise the class with the largest
+    /// predicted indicator.
     pub fn predict_class<D: Data>(&self, x: &D) -> Result<Vec<String>> {
         let classes = self.classes.as_ref().ok_or_else(|| ChemoError::Param("not an OPLS-DA model".into()))?;
-        let yp = Mat::from_column(&self.predict(x)?);
-        Ok(pls::classify(&yp, classes))
+        Ok(pls::classify(&self.predict(x)?, classes))
     }
 
     /// Cross-validated class predictions (OPLS-DA with cross-validation).
     pub fn cv_classes(&self) -> Option<Vec<String>> {
-        let cv = Mat::from_column(self.cv_predictions.as_ref()?);
-        Some(pls::classify(&cv, self.classes.as_ref()?))
+        Some(pls::classify(self.cv_predictions.as_ref()?, self.classes.as_ref()?))
     }
 
-    /// S-plot coordinates per variable: covariance `p(cov)` and correlation
-    /// `p(corr)` of the predictive score with each scaled X variable
-    /// (Wiklund et al. 2008). The predictive score is orthogonal to the
-    /// orthogonal scores, so `X_s't = p t't`.
-    pub fn s_plot(&self) -> (Vec<f64>, Vec<f64>) {
-        let n = self.scores.len() as f64;
-        let tt = dot(&self.scores, &self.scores);
-        let sd_t = (tt / (n - 1.0)).sqrt();
-        let cov: Vec<f64> = self.loadings.iter().map(|p| p * tt / (n - 1.0)).collect();
-        let corr = cov
-            .iter()
-            .enumerate()
-            .map(|(j, c)| {
+    /// S-plot coordinates per variable and predictive component (`p x A`):
+    /// covariance `p(cov)` and correlation `p(corr)` of each predictive score
+    /// with each scaled X variable (Wiklund et al. 2008). All scores are
+    /// mutually orthogonal, so `X_s't_a = p_a t_a't_a`.
+    pub fn s_plot(&self) -> (Mat, Mat) {
+        let (n, p) = (self.scores.nrows() as f64, self.loadings.nrows());
+        let mut cov = Mat::zeros(p, self.n_pred());
+        let mut corr = Mat::zeros(p, self.n_pred());
+        for a in 0..self.n_pred() {
+            let t = self.scores.col(a);
+            let tt = dot(t, t);
+            let sd_t = (tt / (n - 1.0)).sqrt();
+            for j in 0..p {
+                let c = self.loadings.get(j, a) * tt / (n - 1.0);
                 let sd_x = (self.residuals.col_ss_total[j] / (n - 1.0)).sqrt();
-                if sd_x > 0.0 {
-                    c / (sd_t * sd_x)
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+                cov.set(j, a, c);
+                corr.set(j, a, if sd_x > 0.0 { c / (sd_t * sd_x) } else { 0.0 });
+            }
+        }
         (cov, corr)
     }
 }
@@ -354,14 +489,14 @@ impl LatentModel for Opls {
         &self.x_scaler
     }
     fn all_scores(&self) -> Mat {
-        let mut s = Mat::from_column(&self.scores);
+        let mut s = self.scores.clone();
         for k in 0..self.n_ortho() {
             s.push_col(self.ortho_scores.col(k));
         }
         s
     }
     fn projection_weights(&self) -> Mat {
-        // t_ok = X M_{k-1} w_ok and t = X M_K w with
+        // t_ok = X M_{k-1} w_ok and T = X M_K W* with
         // M_k = (I - w_o1 p_o1') ... (I - w_ok p_ok').
         let apply_m = |mut v: Vec<f64>, k: usize| {
             for i in (0..k).rev() {
@@ -370,7 +505,11 @@ impl LatentModel for Opls {
             }
             v
         };
-        let mut r = Mat::from_column(&apply_m(self.weights.clone(), self.n_ortho()));
+        let ws = pls::w_star(&self.weights, &self.loadings);
+        let mut r = Mat::empty(self.weights.nrows());
+        for a in 0..self.n_pred() {
+            r.push_col(&apply_m(ws.col(a).to_vec(), self.n_ortho()));
+        }
         for k in 0..self.n_ortho() {
             r.push_col(&apply_m(self.ortho_weights.col(k).to_vec(), k));
         }
@@ -389,9 +528,12 @@ impl LatentModel for Opls {
             k.deflate(&tk, self.ortho_loadings.col(o));
             to.push(tk);
         }
-        let t = k.mul(&self.weights);
-        k.deflate(&t, &self.loadings);
-        let mut s = Mat::from_column(&t);
+        let mut s = Mat::empty(k.nrows());
+        for a in 0..self.n_pred() {
+            let t = k.mul(self.weights.col(a));
+            k.deflate(&t, self.loadings.col(a));
+            s.push_col(&t);
+        }
         for c in &to {
             s.push_col(c);
         }
@@ -399,63 +541,49 @@ impl LatentModel for Opls {
     }
 }
 
-/// VIP4 (Galindo-Prieto et al. 2014) for one predictive component and the
-/// orthogonal components. Each block's squared normalised loadings are
-/// weighted by the X and Y sums of squares of its components; orthogonal
-/// components explain no Y, and with a single predictive component the
-/// weights cancel, so:
-/// `VIP_pred = sqrt(K) |p| / |p|` and
+/// VIP4 (Galindo-Prieto et al. 2014). Each block's squared normalised
+/// loadings are weighted by the sums of squares its components explain:
+/// predictive components by `SSX_a SSY_a`, orthogonal ones (which explain no
+/// Y) by `SSX_o`:
+/// `VIP_pred = sqrt(K sum_a SSX_a SSY_a (p_a / |p_a|)^2 / sum_a SSX_a SSY_a)`
+/// (`sqrt(K) |p| / |p|` for one predictive component) and
 /// `VIP_ortho = sqrt(K sum_o SSX_o (p_o / |p_o|)^2 / sum_o SSX_o)`.
-fn vip4(p: &[f64], po: &Mat, ssx_ortho: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let k = p.len() as f64;
-    let np = dot(p, p).sqrt();
-    let pred = p.iter().map(|v| k.sqrt() * v.abs() / np).collect();
-    let tot: f64 = ssx_ortho.iter().sum();
-    let ortho = if po.ncols() == 0 || tot <= 0.0 {
-        vec![]
-    } else {
-        let norms: Vec<f64> = (0..po.ncols()).map(|o| dot(po.col(o), po.col(o))).collect();
-        (0..p.len())
+fn vip4(p: &Mat, ssx_pred: &[f64], ssy_pred: &[f64], po: &Mat, ssx_ortho: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let k = p.nrows();
+    let block = |l: &Mat, wts: &[f64]| -> Vec<f64> {
+        let tot: f64 = wts.iter().sum();
+        if l.ncols() == 0 || tot <= 0.0 {
+            return vec![];
+        }
+        let norms: Vec<f64> = (0..l.ncols()).map(|a| dot(l.col(a), l.col(a))).collect();
+        (0..k)
             .map(|j| {
-                let s: f64 = (0..po.ncols()).map(|o| ssx_ortho[o] * po.get(j, o).powi(2) / norms[o]).sum();
-                (k * s / tot).sqrt()
+                let s: f64 = (0..l.ncols()).map(|a| wts[a] * l.get(j, a).powi(2) / norms[a]).sum();
+                (k as f64 * s / tot).sqrt()
             })
             .collect()
     };
-    (pred, ortho)
-}
-
-/// Cross-validated PRESS (in scaled y units) of the OPLS models with
-/// `0..=n_ortho` orthogonal components, and the held-out predictions of the
-/// full model. Each segment's model is refitted on the other rows of the
-/// already-scaled data.
-/// R2Y of the models with `0..=k` orthogonal components of `core`.
-fn r2y_by_ortho<K: Kernel>(k0: &K, ys: &[f64], core: &Core<K>) -> Vec<f64> {
-    let ss_y = dot(ys, ys);
-    let mut e = k0.clone();
-    core.stages
-        .iter()
-        .enumerate()
-        .map(|(k, (w, c))| {
-            if k > 0 {
-                let (_, to, po) = &core.ortho[k - 1];
-                e.deflate(to, po);
-            }
-            let t = e.mul(w);
-            1.0 - ys.iter().zip(&t).map(|(y, ti)| (y - ti * c).powi(2)).sum::<f64>() / ss_y
-        })
-        .collect()
+    let wp: Vec<f64> = ssx_pred.iter().zip(ssy_pred).map(|(a, b)| a * b).collect();
+    (block(p, &wp), block(po, ssx_ortho))
 }
 
 /// ropls' automatic number of orthogonal components (at most `max_ortho`).
-fn auto_ortho<K: Kernel>(k0: &K, ys: &[f64], folds: &Folds, max_ortho: usize) -> Result<usize> {
-    let ss_y = dot(ys, ys);
-    let core = opls_core(k0, ys, max_ortho);
-    let r2y = r2y_by_ortho(k0, ys, &core);
-    let (press, _) = cv_press(k0, ys, max_ortho, folds)?;
+fn auto_ortho<K: Kernel>(
+    k0: &K,
+    ys: &Mat,
+    n_pred: usize,
+    folds: &Folds,
+    max_ortho: usize,
+    opts: &OplsOptions,
+) -> Result<usize> {
+    let ss_y = ss(ys);
+    let core = opls_core(k0, ys, n_pred, max_ortho, opts.tol, opts.max_iter);
+    let r2y: Vec<f64> =
+        core.stages.iter().map(|c| 1.0 - sub_ss(ys, &fitted_scaled(c, ys.nrows(), ys.ncols())) / ss_y).collect();
+    let (press, _) = cv_press(k0, ys, n_pred, max_ortho, folds, opts)?;
     let q2: Vec<f64> = press.iter().map(|pr| 1.0 - pr / ss_y).collect();
-    // The predictive component: the PLS rule for the first component.
-    let q2_limit = if ys.len() > 100 { 0.0 } else { 0.05 };
+    // The predictive components: the PLS rule.
+    let q2_limit = if ys.nrows() > 100 { 0.0 } else { 0.05 };
     if r2y[0] < 0.01 || q2[0] < q2_limit {
         return Err(ChemoError::NoSignificantComponent);
     }
@@ -466,35 +594,49 @@ fn auto_ortho<K: Kernel>(k0: &K, ys: &[f64], folds: &Folds, max_ortho: usize) ->
     Ok(k)
 }
 
-pub(crate) fn cv_press<K: Kernel>(k0: &K, ys: &[f64], n_ortho: usize, folds: &Folds) -> Result<(Vec<f64>, Vec<f64>)> {
+/// Cross-validated PRESS (scaled Y, pooled) of the OPLS models with
+/// `0..=n_ortho` orthogonal components, and the held-out predictions (scaled)
+/// of the full model. Each segment's model is refitted on the other rows of
+/// the already-scaled data.
+pub(crate) fn cv_press<K: Kernel>(
+    k0: &K,
+    ys: &Mat,
+    n_pred: usize,
+    n_ortho: usize,
+    folds: &Folds,
+    opts: &OplsOptions,
+) -> Result<(Vec<f64>, Mat)> {
     let splits = folds.splits(k0.nrows())?;
-    let parts: Vec<(Vec<f64>, Vec<usize>, Vec<f64>)> = splits
+    let m = ys.ncols();
+    let parts: Vec<(Vec<f64>, Vec<usize>, Mat)> = splits
         .par_iter()
         .map(|(train, test)| {
-            let ytr: Vec<f64> = train.iter().map(|&i| ys[i]).collect();
-            let core = opls_core(&k0.select_rows(train), &ytr, n_ortho);
+            let core =
+                opls_core(&k0.select_rows(train), &ys.select_rows(train), n_pred, n_ortho, opts.tol, opts.max_iter);
+            let ytest = ys.select_rows(test);
             let mut e = k0.select_rows(test);
             let mut press = vec![0.0; n_ortho + 1];
-            let mut last = vec![];
-            for (k, (w, c)) in core.stages.iter().enumerate() {
+            let mut last = Mat::zeros(test.len(), m);
+            for (k, comps) in core.stages.iter().enumerate() {
                 if k > 0 {
                     let (wo, _, po) = &core.ortho[k - 1];
                     let to = e.mul(wo);
                     e.deflate(&to, po);
                 }
-                let t = e.mul(w);
-                last = t.iter().map(|v| v * c).collect();
-                press[k] = test.iter().zip(&last).map(|(&i, yp)| (ys[i] - yp).powi(2)).sum::<f64>();
+                last = predict_comps(&e, comps, m);
+                press[k] = sub_ss(&ytest, &last);
             }
             (press, test.clone(), last)
         })
         .collect();
     let mut press = vec![0.0; n_ortho + 1];
-    let mut pred = vec![0.0; ys.len()];
+    let mut pred = Mat::zeros(ys.nrows(), m);
     for (pr, test, last) in parts {
         press.iter_mut().zip(&pr).for_each(|(a, b)| *a += b);
-        for (&i, v) in test.iter().zip(&last) {
-            pred[i] = *v;
+        for k in 0..m {
+            for (r, &i) in test.iter().enumerate() {
+                pred.set(i, k, last.get(r, k));
+            }
         }
     }
     Ok((press, pred))

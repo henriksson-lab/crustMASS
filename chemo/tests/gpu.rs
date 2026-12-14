@@ -53,7 +53,7 @@ fn gpu_matches_cpu() {
         assert!(diff(&l.q2, &lc.q2) < 1e-8, "PLS Q2");
         assert!(diff(l.predict(g).unwrap().as_slice(), lc.predict(&x).unwrap().as_slice()) < 1e-8, "PLS predict");
         let o = Opls::fit(g, &y, &oo).unwrap();
-        assert!(diff(&o.scores, &oc.scores) < 1e-8, "OPLS scores");
+        assert!(diff(o.scores.as_slice(), oc.scores.as_slice()) < 1e-8, "OPLS scores");
         assert!((o.q2.unwrap() - oc.q2.unwrap()).abs() < 1e-10, "OPLS Q2");
     }
     let (yb, _) = data(60, 8, 2);

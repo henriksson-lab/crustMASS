@@ -75,11 +75,12 @@ fn sparse_and_dense_give_the_same_models() {
 
     let oo = OplsOptions { n_ortho: Some(2), ..Default::default() };
     let (a, b) = (Opls::fit(&x, &y, &oo).unwrap(), Opls::fit(&xs, &y, &oo).unwrap());
-    assert!(max_abs_diff(&a.scores, &b.scores) < 1e-8, "OPLS scores");
+    assert!(max_abs_diff(a.scores.as_slice(), b.scores.as_slice()) < 1e-8, "OPLS scores");
     assert!((a.q2.unwrap() - b.q2.unwrap()).abs() < 1e-10, "OPLS Q2");
     assert!(max_abs_diff(&a.hotelling_t2(), &b.hotelling_t2()) < 1e-8, "OPLS T2");
     assert!(max_abs_diff(&a.dmodx(), &b.dmodx()) < 1e-8, "OPLS DModX");
-    assert!(max_abs_diff(&a.predict(&xnew).unwrap(), &b.predict(&xnew_s).unwrap()) < 1e-8, "OPLS predictions");
+    let (pa, pb) = (a.predict(&xnew).unwrap(), b.predict(&xnew_s).unwrap());
+    assert!(max_abs_diff(pa.as_slice(), pb.as_slice()) < 1e-8, "OPLS predictions");
 
     let yb = latent(48, 7, 2, 0.5, 0.0, 3).0;
     let o2 = O2plsOptions { n_joint: 2, n_x_ortho: 1, n_y_ortho: 1, ..Default::default() };
@@ -100,7 +101,7 @@ fn diagnostics_identities() {
     let rows: Vec<usize> = (0..n).collect();
     let sc = m.score_contributions(&x, &rows).unwrap();
     for i in 0..n {
-        assert!((sc[0].row(i).iter().sum::<f64>() - m.scores[i]).abs() < 1e-9);
+        assert!((sc[0].row(i).iter().sum::<f64>() - m.scores.get(i, 0)).abs() < 1e-9);
     }
     let t2c = m.t2_contributions(&x, &rows).unwrap();
     let t2 = m.hotelling_t2();
@@ -132,17 +133,17 @@ fn diagnostics_identities() {
     assert!(m.dmodx_limit(0.05) > 1.0);
     // S-plot correlation equals the direct correlation of t with X_s.
     let (_, corr) = m.s_plot();
-    for (j, c) in corr.iter().enumerate() {
+    for (j, c) in corr.col(0).iter().enumerate() {
         let col = xs.col(j);
-        let r = pearson(&m.scores, col);
+        let r = pearson(m.scores.col(0), col);
         assert!((c - r).abs() < 1e-9, "p(corr)[{j}]");
     }
     // Coefficients for unscaled data reproduce the predictions.
     let (b0, b) = m.coefficients_original();
     let fit = m.fitted();
     for i in 0..n {
-        let yp = b0 + x.row(i).iter().zip(&b).map(|(a, c)| a * c).sum::<f64>();
-        assert!((yp - fit[i]).abs() < 1e-9);
+        let yp = b0[0] + x.row(i).iter().zip(b.col(0)).map(|(a, c)| a * c).sum::<f64>();
+        assert!((yp - fit.get(i, 0)).abs() < 1e-9);
     }
     let pls = Pls::fit(&x, &Mat::from_column(&y), &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
     let (b0, b) = pls.coefficients_original();
@@ -213,7 +214,7 @@ fn permutation_tests_and_cv_anova() {
     assert!(pn.q2 < 0.1);
 
     let m = Opls::fit(&x, &y, &oo).unwrap();
-    let a = m.cv_anova(&y).unwrap();
+    let a = m.cv_anova(&Mat::from_column(&y)).unwrap().remove(0);
     assert!(a.p < 1e-6 && a.f > 10.0);
     assert_eq!(a.df_regression, 4.0);
     assert_eq!(a.df_residual, 36.0 - 4.0 - 1.0);
@@ -371,4 +372,106 @@ fn folds_variants_run() {
         let m = Opls::fit(&x, &y, &OplsOptions { n_ortho: Some(1), folds: Some(f), ..Default::default() }).unwrap();
         assert!(m.q2.unwrap() > 0.5);
     }
+}
+
+/// Three classes along two latent directions, plus strong variation
+/// unrelated to the classes.
+fn three_classes(seed: u64) -> (Mat, Vec<String>) {
+    let mut r = Rng::new(seed);
+    let (n, p) = (60, 20);
+    let l: Vec<Vec<f64>> = (0..3).map(|_| (0..p).map(|_| r.normal()).collect()).collect();
+    let mut x = Mat::zeros(n, p);
+    let mut labels = vec![];
+    for i in 0..n {
+        let g = i % 3;
+        let centre = [[0.0, 0.0], [1.5, 0.0], [0.0, 1.5]][g];
+        let (a, b) = (centre[0] + 0.5 * r.normal(), centre[1] + 0.5 * r.normal());
+        let o = 3.0 * r.normal();
+        for j in 0..p {
+            x.set(i, j, 10.0 + a * l[0][j] + b * l[1][j] + o * l[2][j] + 0.3 * r.normal());
+        }
+        labels.push(["ctrl", "dose1", "dose2"][g].to_string());
+    }
+    (x, labels)
+}
+
+#[test]
+fn multiclass_oplsda() {
+    let (x, labels) = three_classes(71);
+    let m = Opls::fit_da(&x, &labels, &OplsOptions::default()).unwrap();
+    assert_eq!(m.n_pred(), 2, "G - 1 predictive components");
+    assert!(m.n_ortho() >= 1, "the class-unrelated direction is orthogonal");
+    assert_eq!(m.y_weights.nrows(), 3);
+    // Orthogonal scores carry no class information: Y_s' t_o = 0.
+    let (y, _) = chemo::pls::dummy_y(&labels).unwrap();
+    let ys = m.y_scaler.transform(&y).unwrap();
+    for k in 0..m.n_ortho() {
+        for c in 0..3 {
+            let d: f64 = ys.col(c).iter().zip(m.ortho_scores.col(k)).map(|(a, b)| a * b).sum();
+            assert!(d.abs() < 1e-8, "Y'T_o[{c},{k}] = {d}");
+        }
+    }
+    // Scores are mutually orthogonal and equal X_s R.
+    let t = m.all_scores();
+    let tt = t.transpose().matmul(&t);
+    for a in 0..t.ncols() {
+        for b in 0..a {
+            assert!(tt.get(a, b).abs() < 1e-8 * tt.get(a, a), "t{a}'t{b}");
+        }
+    }
+    let xs = m.x_scaler.transform(&x).unwrap();
+    assert!(max_abs_diff(xs.matmul(&m.projection_weights()).as_slice(), t.as_slice()) < 1e-9);
+    // Coefficients reproduce the fitted values; projection reproduces them.
+    let (b0, b) = m.coefficients_original();
+    let fit = m.fitted();
+    for c in 0..3 {
+        for i in 0..60 {
+            let v = b0[c] + x.row(i).iter().zip(b.col(c)).map(|(a, w)| a * w).sum::<f64>();
+            assert!((v - fit.get(i, c)).abs() < 1e-9);
+        }
+    }
+    assert!(max_abs_diff(m.predict(&x).unwrap().as_slice(), fit.as_slice()) < 1e-9);
+    // Cross-validated classification.
+    let cv = m.cv_classes().unwrap();
+    let cm = confusion_matrix(&labels, &cv, m.classes.as_ref().unwrap());
+    let correct = (0..3).map(|k| cm.get(k, k)).sum::<f64>();
+    assert!(correct >= 50.0, "{correct}/60 correct");
+    assert_eq!(m.cv_anova(&y).unwrap().len(), 3);
+    let (cov, corr) = m.s_plot();
+    assert_eq!((cov.ncols(), corr.ncols()), (2, 2));
+    assert_eq!(m.vip_pred.len(), 20);
+    // Sparse data give the same model.
+    let s = Opls::fit_da(&CsrMat::from_dense(&x).unwrap(), &labels, &OplsOptions::default()).unwrap();
+    assert!(max_abs_diff(s.all_scores().as_slice(), t.as_slice()) < 1e-8);
+}
+
+#[test]
+fn multi_response_opls() {
+    let (x, y1) = latent(50, 15, 3, 0.3, 0.0, 81);
+    let mut r = Rng::new(82);
+    let y2: Vec<f64> = (0..50).map(|i| 0.5 * y1[i] + x.get(i, 3) * 0.2 + 0.3 * r.normal()).collect();
+    let mut y = Mat::from_column(&y1);
+    y.push_col(&y2);
+    // Without orthogonal components OPLS is PLS.
+    let o = Opls::fit_multi(&x, &y, &OplsOptions { n_ortho: Some(0), n_pred: Some(2), ..Default::default() }).unwrap();
+    let p = Pls::fit(&x, &y, &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
+    assert!(max_abs_diff(o.fitted().as_slice(), p.fitted().unwrap().as_slice()) < 1e-9);
+    assert!((o.r2y - p.r2y_cum[1]).abs() < 1e-10);
+    // With orthogonal components: scores uncorrelated with both responses.
+    let m = Opls::fit_multi(&x, &y, &OplsOptions { n_ortho: Some(2), ..Default::default() }).unwrap();
+    assert_eq!(m.n_pred(), 2);
+    let ys = m.y_scaler.transform(&y).unwrap();
+    for k in 0..2 {
+        for c in 0..2 {
+            let d: f64 = ys.col(c).iter().zip(m.ortho_scores.col(k)).map(|(a, b)| a * b).sum();
+            assert!(d.abs() < 1e-8, "Y'T_o[{c},{k}] = {d}");
+        }
+    }
+    assert!(m.q2.unwrap() > 0.5);
+    assert_eq!(m.rmsee(&y).unwrap().len(), 2);
+    // A single-column fit_multi is fit.
+    let a =
+        Opls::fit_multi(&x, &Mat::from_column(&y1), &OplsOptions { n_ortho: Some(1), ..Default::default() }).unwrap();
+    let b = Opls::fit(&x, &y1, &OplsOptions { n_ortho: Some(1), ..Default::default() }).unwrap();
+    assert_eq!(a.scores.as_slice(), b.scores.as_slice());
 }
