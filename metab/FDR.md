@@ -188,20 +188,21 @@ With pi0 = 1 (`separate-nopi0`):
 
 Data: EPA ENTACT synthetic mixtures, MassIVE MSV000091754 (Talavera Andujar
 et al. 2023): Q Exactive HF, reverse phase, DDA with an inclusion list of
-the mix masses, one collision energy per run, centroided mzML. Each mix
-has about 95-365 named substances (`other/Unblinded_files/MixNNN_CmpdList.csv`,
-with InChIKey and formula). Files are under
-`/husky/temp/metab/bench/MSV000091754/` and come from
-`https://massive.ucsd.edu/ProteoSAFe/DownloadResultFile?forceDownload=true&file=f.MSV000091754/peak/20200303_ENTACT_RP_mzML/mixNNN/20200303_ENTACT_RP_mixNNN_{pos,neg}_CE30.mzML`.
-MassIVE returned HTTP 429 after the first few requests (about one file per
-30 minutes after that), so only three CE30 runs are evaluated so far:
-mix499 pos and neg, and mix501 pos (2,502 features with MS2).
+the mix masses, one collision energy per run, centroided mzML. There are
+ten mixes (499-508), with 94-365 named substances each
+(`other/Unblinded_files/MixNNN_CmpdList.csv`, with InChIKey and formula).
+All 20 CE30 runs (10 mixes, positive and negative) are evaluated, under
+`/husky/temp/metab/bench/MSV000091754/`. The HTTPS download endpoint
+rate-limits (HTTP 429), so they were fetched over FTPS:
+`curl --ssl-reqd ftp://massive-ftp.ucsd.edu/v05/MSV000091754/peak/20200303_ENTACT_RP_mzML/mixNNN/`
+(mix500's files are named `20200303_ENTACT_mix500_*`, without `RP_`). The
+compound lists are under `.../v05/MSV000091754/other/Unblinded_files/`.
 
 The MassBank `MSBNK-LCSB-` records (5,582 spectra) were made from these
-runs and are removed from the library. The run is processed as in
-`massmetab search`: `LcmsRun::open`, `find_features` with defaults,
-identity search with weighted entropy, 10 ppm, 0.02 Da, top 1, no minimum
-similarity, decoys as in benchmark 1.
+runs and are removed from the library (89,192 spectra remain). Each run is
+processed as in `massmetab search`: `LcmsRun::open`, `find_features` with
+defaults, identity search with weighted entropy, 10 ppm, 0.02 Da, top 1,
+no minimum similarity, and decoys as in benchmark 1.
 
 ```sh
 cargo run --release --example fdr_lcms -- massbank-2026.11-curated.msp \
@@ -209,59 +210,88 @@ cargo run --release --example fdr_lcms -- massbank-2026.11-curated.msp \
   /husky/temp/metab/bench/MSV000091754/mzml/*.mzML
 ```
 
-Truth: a rank-1 hit is correct when its first InChIKey block is in the
-run's mix. "mix mass": features whose m/z is the [M+H]+ / [M-H]- of a mix
-compound (5 ppm), so that the true compound is known up to isomers. On
-all features the hits outside the mix list are mostly real chemicals:
-solvent and plastic background, e.g. caprolactam, N-methylpyrrolidone,
-amine-oxide and quaternary-ammonium surfactants, acetyl tributyl citrate,
-MEHP and dicyclohexylurea, often at many retention times. Counted as false,
-they give an upper bound on the FDP. (`fdr_lcms` also gives a lower bound
-that excludes compounds recurring outside their mix in 3 or more runs; with
-3 runs this excludes nothing yet.)
-
-Of the 285 mix compounds over the three runs, 171 are in the library at the
+The 20 runs take 41 s and give 19,338 features with MS2. Mix compounds
+summed over the runs number 3,868; 2,024 of them are in the library at the
 run's polarity.
 
-Concatenated competition, q-values per run (as `massmetab search`):
+Truth: a rank-1 hit is correct when its first InChIKey block is in the
+run's mix. "mix mass" restricts to features whose m/z is the
+[M+H]+ / [M-H]- of a mix compound (5 ppm), where the true compound is known
+up to isomers.
 
-| decoys | features | q <= | accepted | correct | FDP (structure) | FDP (formula) | mix compounds found |
-|---|---|---:|---:|---:|---:|---:|---:|
-| naive | mix mass | 0.01 | 0 | 0 | - | - | 0 |
-| naive | mix mass | 0.05 | 106 | 96 | 0.094 | 0.000 | 81 |
-| spectrum | mix mass | 0.05 | 112 | 99 | 0.116 | 0.000 | 82 |
-| mirror | mix mass | 0.05 | 113 | 97 | 0.142 | 0.000 | 81 |
-| naive | all | 0.05 | 212 | 104 | 0.509 (upper) | 0.462 (upper) | 83 |
-| spectrum | all | 0.05 | 243 | 107 | 0.560 (upper) | 0.506 (upper) | 84 |
+On all features, the hits outside the mix list are mostly real chemicals:
+solvent and plastic background, surfactants, plasticisers. Counting them
+as false gives the "upper" FDP. 65 compounds are the rank-1 hit
+(similarity >= 0.5) outside their mix in 3 or more runs of one polarity.
+Examples:
+- caprolactam, N-methylpyrrolidone, dicyclohexylurea;
+- amine oxides and quaternary ammonium surfactants, lauryl and tetradecyl
+  sulfate;
+- tributyl acetylcitrate, DEHP, mono(2-ethylhexyl) adipate;
+- dicarboxylic acids, TFA.
 
-A run has about 100 annotated features. With the +1 correction the lowest
-reachable q is then about 1/100, so q <= 0.01 accepts nothing per run.
-Pooling the three runs' features (`search_features` + `assign_q_values`
-over all of them) makes 1% reachable:
+The "lower" FDP leaves those recurring compounds out. Some are also
+ENTACT compounds carried over between injections.
 
-| decoys | features | q <= | accepted | correct | FDP (structure) | FDP (formula) | mix compounds found |
-|---|---|---:|---:|---:|---:|---:|---:|
-| naive | mix mass | 0.01 | 78 | 72 | 0.077 | 0.000 | 61 |
-| naive | mix mass | 0.05 | 109 | 96 | 0.119 | 0.000 | 80 |
-| spectrum | mix mass | 0.01 | 78 | 72 | 0.077 | 0.000 | 61 |
-| spectrum | mix mass | 0.05 | 113 | 100 | 0.115 | 0.000 | 83 |
-| mirror | mix mass | 0.01 | 0 | 0 | - | - | 0 |
-| mirror | mix mass | 0.05 | 115 | 98 | 0.148 | 0.000 | 81 |
-| naive | all | 0.01 | 122 | 73 | 0.402 (upper) | 0.352 (upper) | 62 |
+### q-values per run against pooled over the 20 runs
 
-Separate search, pi0 = 1, per run: q <= 0.01 gives 87 accepted at mix
-masses (naive; 81 correct, FDP 0.069, formula 0.000) and 80 (spectrum;
-FDP 0.075). Fixed thresholds without decoys, mix masses: similarity 0.5
-gives 101 accepted, FDP 0.109; 0.7 gives 81, FDP 0.074; 0.9 gives 50, FDP
-0.040.
+Concatenated competition (the default). Rank-1 hits; "found" counts
+distinct mix compounds over runs.
 
-At mix masses, every wrong hit has the mix compound's formula: an isomer
-in the library, mostly where the mix compound itself is not in the library.
-So the real-data result matches benchmark 1. The q-values are right for
-chance matches (formula-level FDP 0 against an estimated 1-5%:
-conservative on these clean standards). Isomer confusion of 7-12% comes on
-top and no decoy method sees it. Full output: `fdr_lcms` (tables also for
-q <= 0.1 and 0.2).
+| decoys | q-values | features | q <= | accepted | correct | FDP upper | FDP lower | FDP formula | found |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| naive | per run | mix mass | 0.01 | 647 | 599 | 0.074 | 0.048 | 0.000 | 517 |
+| naive | per run | mix mass | 0.05 | 1364 | 1200 | 0.120 | 0.068 | 0.004 | 958 |
+| naive | pooled | mix mass | 0.01 | 1160 | 1057 | 0.089 | 0.048 | 0.000 | 867 |
+| naive | pooled | mix mass | 0.05 | 1401 | 1233 | 0.120 | 0.067 | 0.004 | 977 |
+| spectrum | pooled | mix mass | 0.01 | 0 | 0 | - | - | - | 0 |
+| spectrum | pooled | mix mass | 0.05 | 1375 | 1217 | 0.115 | 0.060 | 0.003 | 966 |
+| mirror | pooled | mix mass | 0.01 | 1130 | 1034 | 0.085 | 0.047 | 0.000 | 850 |
+| mirror | pooled | mix mass | 0.05 | 1494 | 1268 | 0.151 | 0.101 | 0.005 | 991 |
+| naive | pooled | all | 0.01 | 1675 | 1091 | 0.349 | 0.122 | 0.286 (upper) | 882 |
+| naive | pooled | all | 0.05 | 2413 | 1293 | 0.464 | 0.233 | 0.395 (upper) | 997 |
+
+Separate searches with pi0 = 1, naive decoys, pooled, at mix masses:
+- q <= 0.01: 1025 accepted, FDP 0.085 upper / 0.045 lower, formula 0.000;
+- q <= 0.05: 1306 accepted, FDP 0.110 / 0.056.
+
+Fixed similarity thresholds without decoys, at mix masses:
+
+| similarity >= | accepted | FDP upper | FDP lower | found |
+|---:|---:|---:|---:|---:|
+| 0.5 | 1281 | 0.105 | 0.052 | 932 |
+| 0.7 | 1058 | 0.086 | 0.047 | 802 |
+| 0.9 | 563 | 0.052 | 0.027 | 470 |
+
+Full output, including q <= 0.1 and 0.2: `fdr_lcms`.
+
+Reading:
+
+- **Pooling.** A run has 50-150 annotated features, so per run the +1
+  correction keeps q above 0.01 in many runs. Pooling the 20 runs accepts
+  1,160 hits at q <= 0.01 instead of 647, and finds 867 mix compounds
+  instead of 517, with the same formula-level FDP (0). `massmetab search`
+  with several inputs pools by default. `massmetab search mzml/*.mzML`
+  over the 20 runs takes 29 s and peaks at 0.6 GB.
+- **Calibration.** At the formula level the estimate holds or is
+  conservative: formula FDP 0.000 at q <= 0.01 and 0.004 at q <= 0.05.
+  Among mix masses, the wrong structures all have a mix compound's formula,
+  so they are isomers in the library. Mostly they occur where the mix
+  compound itself is not in the library. Structure-level FDP is 5-9% at
+  q <= 0.01 and 7-12% at q <= 0.05, between the lower and upper bounds.
+  As in benchmark 1, no decoy method sees isomer confusion.
+- **Spectrum-based decoys** reach high similarities for a few queries.
+  Pooled, their decoy share above every threshold stays over 1%, so
+  q <= 0.01 accepts nothing (per run, some runs still reach it: 155
+  accepted). Naive decoys remain the default.
+- **Recall.** 867 of the 2,024 library-covered mix compounds (43%) are
+  found at q <= 0.01, and 977 (48%) at q <= 0.05. With no threshold at
+  all, at most 1,033 (51%) have a correct rank-1 hit. The rest are lost
+  before scoring: no feature with MS2 at that polarity, a weak or chimeric
+  spectrum, or a library spectrum at a different collision energy or on a
+  different instrument. Of all 3,868 mix compounds, 22% are found at
+  q <= 0.01. The library's coverage of the mixes (52%) limits recall as
+  much as the search does.
 
 ## Open problems
 
@@ -289,6 +319,3 @@ q <= 0.1 and 0.2).
   old behaviour). Pooling is over features, so one compound seen in many
   runs counts many times; q-values per consensus feature after alignment
   are still to do.
-- The ENTACT benchmark covers only 3 of 20 CE30 runs (MassIVE rate limits);
-  rerun `fdr_lcms` when the rest are downloaded. The recurring-background
-  lower bound needs more runs.
