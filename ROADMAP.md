@@ -70,7 +70,10 @@ crates, so it can be split out later.
 - Validation: cross-validation (R2X, R2Y, Q2), permutation tests, CV-ANOVA.
 - Diagnostics: Hotelling T2 with ellipse, DModX, VIP, S-plot and loadings,
   contributions.
-- Data from many modalities: dense and sparse X. Bring in
-  henriksson-lab/sparse-opls (sparse X, DESeq2-style VST, optional CUDA) as the
-  sparse OPLS backend. That repository has no licence yet.
+- Data from many modalities: dense and sparse X.
+- Pure Rust, with CPU and GPU backends behind one interface (GPU optional,
+  behind a feature flag).
+- henriksson-lab/sparse-opls (MIT, same author) is inspiration only: code may be
+  copied (sparse X, DESeq2-style VST, CUDA via cuSPARSE/cuBLAS), but chemo does
+  not depend on it or follow its design.
 - Validate numerically against an open reference (R ropls, Bioconductor).
