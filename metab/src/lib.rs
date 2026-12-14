@@ -6,10 +6,18 @@
 //! 1. [`traces`]: mass traces over centroided MS1 scans;
 //! 2. [`peaks`]: chromatographic peaks within each trace;
 //! 3. [`features`]: isotope grouping and MS2 linking;
-//! 4. [`adducts`]: adduct grouping into compounds.
+//! 4. [`adducts`]: adduct grouping into compounds;
+//! 5. [`align`]: alignment across runs and gap filling.
+//!
+//! Annotation: [`library`] (MassBank and MSP), [`entropy`] (spectral
+//! entropy similarity and Flash entropy search), [`annotate`].
 
 pub mod adducts;
+pub mod align;
+pub mod annotate;
+pub mod entropy;
 pub mod features;
+pub mod library;
 pub mod peaks;
 pub mod run;
 pub mod traces;

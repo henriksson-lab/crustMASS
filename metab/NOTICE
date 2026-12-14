@@ -10,3 +10,24 @@ copied:
     BSD-3-Clause).
   - src/features.rs: isotope grouping in the spirit of OpenMS
     FeatureFindingMetabo (same reference).
+
+Spectral entropy similarity and Flash entropy search (src/entropy.rs) are
+ported to Rust from the ms_entropy Python package, version 1.6.2
+(github.com/YuanyueLi/MSEntropy, pypi.org/project/ms-entropy):
+
+  Copyright 2025 Yuanyue Li
+  Licensed under the Apache License, Version 2.0 (a copy is in LICENSE).
+
+Earlier ms_entropy releases were published under the MIT licence. The port
+follows clean_spectrum, centroid_spectrum, apply_weight_to_intensity, the
+pairwise (un)weighted entropy similarity and FlashEntropySearchCore
+(identity, open, neutral loss and hybrid search); it changes the data
+layout (a coarse bin index in place of the 0.0001 Da step array, per-spectrum
+peak lists for identity search) and is not a copy of the Python source.
+
+References: Li et al., Nature Methods 18, 1524-1531 (2021); Li and Fiehn,
+Nature Methods 20, 1475-1478 (2023). The test fixture
+tests/data/entropy_fixture.txt holds synthetic spectra and the values
+ms_entropy 1.6.2 computes for them (written by tools/entropy_fixture.py).
+
+No spectral library data is distributed with this crate; see LIBRARIES.md.

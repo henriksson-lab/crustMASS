@@ -41,6 +41,64 @@ enum Cmd {
         #[arg(long, default_value_t = 3.0)]
         adduct_rt: f32,
     },
+    /// Find features in several runs, align them and fill gaps: a feature
+    /// matrix (one table for all polarities).
+    Align {
+        /// Thermo .raw or centroided mzML files.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Output matrix (TSV).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Also write each run's features here (directory).
+        #[arg(long)]
+        features_dir: Option<PathBuf>,
+        /// m/z tolerance, ppm.
+        #[arg(long, default_value_t = 10.0)]
+        ppm: f64,
+        /// Expected chromatographic FWHM, seconds.
+        #[arg(long, default_value_t = 5.0)]
+        fwhm: f32,
+        /// Maximum distance of corrected apexes within a consensus, seconds.
+        #[arg(long, default_value_t = 10.0)]
+        rt_tol: f32,
+        /// Do not fill gaps from the raw signal.
+        #[arg(long)]
+        no_gap_fill: bool,
+    },
+    /// Find features and search their MS2 scans against a spectral library
+    /// (Flash entropy search).
+    Search {
+        /// Thermo .raw or centroided mzML.
+        input: PathBuf,
+        /// Library: MSP file, MassBank record, or MassBank-data directory.
+        #[arg(short, long)]
+        library: PathBuf,
+        /// Output table (TSV), one row per feature and library hit.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Precursor tolerance (features, MS2 linking, identity search), ppm.
+        #[arg(long, default_value_t = 10.0)]
+        ppm: f64,
+        /// Fragment tolerance, Da (at most 0.024).
+        #[arg(long, default_value_t = 0.02)]
+        ms2_da: f32,
+        /// Minimum entropy similarity.
+        #[arg(long, default_value_t = 0.5)]
+        min_similarity: f32,
+        /// Minimum number of matched fragments.
+        #[arg(long, default_value_t = 1)]
+        min_matched: u16,
+        /// Hits reported per feature.
+        #[arg(long, default_value_t = 3)]
+        top: usize,
+        /// Search mode: identity (precursor matched), open, neutral-loss or hybrid.
+        #[arg(long, default_value = "identity")]
+        mode: String,
+        /// Unweighted entropy similarity instead of entropy-weighted.
+        #[arg(long)]
+        unweighted: bool,
+    },
 }
 
 fn main() -> std::io::Result<()> {
@@ -93,6 +151,152 @@ fn main() -> std::io::Result<()> {
                 next_group += s.groups;
             }
         }
+        Cmd::Search {
+            input,
+            library,
+            out,
+            ppm,
+            ms2_da,
+            min_similarity,
+            min_matched,
+            top,
+            mode,
+            unweighted,
+        } => {
+            use massrust_metab::annotate::{self, AnnotateParams, LibraryIndex};
+            use massrust_metab::entropy::SearchMode;
+            let mode = match mode.as_str() {
+                "identity" => SearchMode::Identity,
+                "open" => SearchMode::Open,
+                "neutral-loss" => SearchMode::NeutralLoss,
+                "hybrid" => SearchMode::Hybrid,
+                m => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown search mode {m}"))),
+            };
+            let t = Instant::now();
+            let lib = massrust_metab::library::Library::open(&library)?;
+            log::info!(
+                "{}: {} library spectra read in {:.1} s",
+                library.display(),
+                lib.len(),
+                t.elapsed().as_secs_f64()
+            );
+            let t = Instant::now();
+            let runs = LcmsRun::open(&input)?;
+            log::info!("{} read in {:.1} s", input.display(), t.elapsed().as_secs_f64());
+            let mut fp = FeatureParams::new();
+            fp.traces.ppm = ppm;
+            fp.isotopes.ppm = ppm;
+            fp.ms2_ppm = ppm;
+            fp.adducts.ppm = ppm;
+            let ap = AnnotateParams {
+                precursor_ppm: ppm,
+                ms2_da,
+                min_similarity,
+                min_matched_peaks: min_matched,
+                top,
+                mode,
+                weighted: !unweighted,
+                ..Default::default()
+            };
+            let mut w = BufWriter::new(File::create(&out)?);
+            annotate::write_header(&mut w)?;
+            let mut next_id = 1;
+            for run in &runs {
+                log::info!("{}", run.summary());
+                let (f, s) = find_features(run, &fp);
+                if run.polarity == 0 {
+                    log::warn!("unknown polarity: no library search");
+                    next_id += f.len();
+                    continue;
+                }
+                let t = Instant::now();
+                let idx = LibraryIndex::new(&lib, run.polarity, &ap);
+                log::info!(
+                    "{} library spectra of polarity {} indexed in {:.2} s",
+                    idx.index.len(),
+                    run.polarity,
+                    t.elapsed().as_secs_f64()
+                );
+                let t = Instant::now();
+                let m = annotate::annotate_with(&f, run, &lib, &idx, &ap);
+                let scans: usize = f.iter().map(|x| x.ms2.len()).sum();
+                let annotated = m.iter().filter(|x| x.rank == 1).count();
+                log::info!(
+                    "{} features, {} with MS2 ({} scans): {} annotated, {} hits in {:.2} s",
+                    s.features,
+                    s.with_ms2,
+                    scans,
+                    annotated,
+                    m.len(),
+                    t.elapsed().as_secs_f64()
+                );
+                annotate::write_rows(&mut w, &m, &f, run, &lib, next_id)?;
+                next_id += f.len();
+            }
+        }
+        Cmd::Align { inputs, out, features_dir, ppm, fwhm, rt_tol, no_gap_fill } => {
+            align(&inputs, &out, features_dir.as_deref(), ppm, fwhm, rt_tol, !no_gap_fill)?;
+        }
+    }
+    Ok(())
+}
+
+fn align(inputs: &[PathBuf], out: &std::path::Path, features_dir: Option<&std::path::Path>, ppm: f64, fwhm: f32, rt_tol: f32, fill: bool) -> std::io::Result<()> {
+    use massrust_metab::align::{self, AlignParams};
+    use massrust_metab::features::{write_header, write_rows, Feature};
+    let mut p = FeatureParams::new();
+    p.traces.ppm = ppm;
+    p.isotopes.ppm = ppm;
+    p.ms2_ppm = ppm;
+    p.adducts.ppm = ppm;
+    p.peaks.fwhm = fwhm;
+    let ap = AlignParams { ppm, rt_tol, ..Default::default() };
+    let names: Vec<String> = inputs.iter().map(|x| x.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+    // runs are read and processed in turn (memory), feature finding is
+    // parallel inside; one entry per (input, polarity)
+    let t = Instant::now();
+    let mut per: Vec<(usize, LcmsRun, Vec<Feature>)> = Vec::new();
+    for (k, path) in inputs.iter().enumerate() {
+        for run in LcmsRun::open(path)? {
+            let (f, s) = find_features(&run, &p);
+            log::info!("{} (polarity {}): {} features ({} with isotopes)", names[k], run.polarity, s.features, s.with_isotopes);
+            if let Some(dir) = features_dir {
+                std::fs::create_dir_all(dir)?;
+                let sfx = match run.polarity { -1 => "neg", 1 => "pos", _ => "unk" };
+                let mut w = BufWriter::new(File::create(dir.join(format!("{}.{sfx}.features.tsv", names[k])))?);
+                write_header(&mut w)?;
+                write_rows(&mut w, &f, run.polarity, 1, 1)?;
+            }
+            per.push((k, run, f));
+        }
+    }
+    log::info!("feature finding: {:.1} s", t.elapsed().as_secs_f64());
+    let mut w = BufWriter::new(File::create(out)?);
+    let mut first_id = 1;
+    let mut header = true;
+    for pol in [1i8, -1, 0] {
+        let idx: Vec<usize> = (0..per.len()).filter(|&i| per[i].1.polarity == pol).collect();
+        if idx.is_empty() {
+            continue;
+        }
+        // one column per input; inputs without this polarity stay empty
+        let feats: Vec<Vec<Feature>> = (0..inputs.len()).map(|k| idx.iter().find(|&&i| per[i].0 == k).map(|&i| per[i].2.clone()).unwrap_or_default()).collect();
+        let (reference, warps, marks) = align::warps(&feats, &ap);
+        for k in 0..inputs.len() {
+            log::info!("{}: {} landmarks, max shift {:.1} s{}", names[k], marks[k], warps[k].max_shift(), if k == reference { " (reference)" } else { "" });
+        }
+        let mut cons = align::cluster(&feats, &warps, &ap);
+        if fill {
+            let empty = massrust_metab::run::Ms1::default();
+            let ms1: Vec<&massrust_metab::run::Ms1> =
+                (0..inputs.len()).map(|k| idx.iter().find(|&&i| per[i].0 == k).map(|&i| &per[i].1.ms1).unwrap_or(&empty)).collect();
+            align::gap_fill(&mut cons, &ms1, &warps, ppm);
+        }
+        let full = cons.iter().filter(|c| c.n_detected() == inputs.len()).count();
+        log::info!("polarity {pol}: {} consensus features, {} detected in all runs", cons.len(), full);
+        align::write_matrix(&mut w, &cons, &names, pol, first_id, header)?;
+        header = false;
+        first_id += cons.len();
     }
     Ok(())
 }

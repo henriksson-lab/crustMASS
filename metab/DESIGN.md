@@ -46,18 +46,34 @@ other restricted tools are used through their papers only.
    mzmine ion identity networking.
 7. **Output**: `features.tsv`, one row per feature, with polarity, isotope
    pattern, MS2 count, compound group, adduct and neutral mass.
+8. **Alignment** (`align.rs`, `massmetab align`): per polarity, the run
+   with most features is the reference. Landmarks are isotope-confirmed
+   features that are each other's unique match; a robust LOESS of the RT
+   difference, made monotone, warps each run. Features of all runs, most
+   intense first, take the nearest feature of every other run (one per run)
+   within ppm and an RT tolerance widened to half the FWHM for broad peaks.
+   Missing cells are gap-filled by integrating the raw MS1 signal over the
+   consensus window mapped back to the run's time. Output: a matrix of
+   areas plus detected/filled flags.
+9. **Library search** (`library.rs`, `entropy.rs`, `annotate.rs`,
+   `massmetab search`): MassBank records and MSP; spectral entropy
+   similarity and Flash entropy search (identity, open, neutral loss,
+   hybrid) ported from ms_entropy 1.6.2 (Apache-2.0) and checked against it
+   to 1e-6. Library curation policy and rebuild: `LIBRARIES.md`.
 
 ## Next
 
 - In-source fragment grouping, and adduct-group scoring that does not rely
   on one fixed adduct list.
-- Alignment across runs (RT warping, m/z and RT tolerance clustering), gap
-  filling, and a feature matrix. Compare with asari's mass tracks, which
-  avoid per-sample feature lists.
+- Mass recalibration per run: MTBLS66 runs sit at +6..+10 ppm against
+  library masses (consistent between runs to about 1 ppm). Estimate the
+  offset from confident library hits or known background ions.
+- Compare alignment with asari's mass tracks, which avoid per-sample
+  feature lists.
+- Search: use precursor charge; GNPS/MoNA CC0/CC-BY subsets.
 - Validation against a MetaboLights dataset with known standards, and
   against OpenMS FeatureFinderMetabo and asari output on the same files.
-- Then formula annotation, entropy library search and annotation FDR
-  (ROADMAP B2-B4).
+- Then formula annotation and annotation FDR (ROADMAP B2, B4).
 
 ## Validation
 
@@ -72,3 +88,15 @@ other restricted tools are used through their papers only.
     (4233 of 4763) fall on a feature; 17 pairs of features share m/z and
     overlapping RT (split peaks). Median m/z spread within a peak is
     2.1 ppm.
+  - MTBLS66 runs 001-006 aligned (2026-12-14): 4-11k features per run,
+    30190 consensus features, 3329 detected in all of 003-006 (similar
+    samples; 001 and 002 differ). Between runs, isotope-confirmed features
+    agree to about 1 ppm (q10-q90 -1..+1.2) and RT shifts are 1-4 s (23 s
+    for 001). Same-m/z consensus pairs with disjoint runs, 10-30 s apart,
+    are spread evenly over that range: no sign of a systematic RT error.
+    Feature finding, not alignment, limits completeness: even in the top
+    height quartile, 12% of a run's features have no m/z match in another
+    run.
+  - Library search of MTBLS66 004 against curated MassBank (65169 positive
+    spectra): 545 features with MS2, 48 annotated (similarity >= 0.5),
+    0.9 s index build, 0.02 s search.
