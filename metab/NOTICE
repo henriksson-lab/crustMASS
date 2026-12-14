@@ -1,0 +1,12 @@
+massrust-metab
+Copyright 2026 Johan Henriksson
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The feature finder follows published algorithms; no third-party code is
+copied:
+  - src/traces.rs: mass trace detection as described for OpenMS
+    MassTraceDetection (Kenar et al., BMC Bioinformatics 2014; OpenMS is
+    BSD-3-Clause).
+  - src/features.rs: isotope grouping in the spirit of OpenMS
+    FeatureFindingMetabo (same reference).

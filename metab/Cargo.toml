@@ -1,0 +1,21 @@
+[package]
+name = "massrust-metab"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Untargeted LC-MS/MS metabolomics: feature finding and annotation"
+
+[lib]
+name = "massrust_metab"
+
+[[bin]]
+name = "massmetab"
+path = "src/main.rs"
+
+[dependencies]
+mzdata = { path = "../mzdata", default-features = false, features = ["mzml", "thermo_native", "zlib-ng-compat"] }
+rayon = "1.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+log = "0.4"
+env_logger = "0.11"

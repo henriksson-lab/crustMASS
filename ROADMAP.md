@@ -7,7 +7,7 @@ Status as of 2026-12-14. Gap numbers refer to `OPEN_SOURCE_GAPS.md`.
 | Workstream | Location | Gap | State |
 |---|---|---|---|
 | A. DIA engine | `dia/` | 1, 9 | Active. Astral and QE competitive with DIA-NN; timsTOF behind at low prevalence. |
-| B. Metabolomics LC-MS annotation | `metab/` (new) | 2, 3 | To start. |
+| B. Metabolomics LC-MS annotation | `metab/` | 2, 3 | Started: single-run feature finding (traces, peaks, isotopes, adducts). |
 | C. Readers: SCIEX and mzPeak | `mzdata/` (fork) | 4 | To start. |
 | D. Multivariate statistics (SIMCA-like) | `chemo/` (new) | - | To start. |
 

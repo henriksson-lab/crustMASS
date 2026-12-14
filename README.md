@@ -9,6 +9,7 @@ depend on each other; they may be split into separate repositories later.
 | Path | What |
 | --- | --- |
 | `dia/` | `massrust-dia` (binary `massdia`): a library-free DIA proteomics engine. See `dia/DESIGN.md`. |
+| `metab/` | `massrust-metab` (binary `massmetab`): untargeted LC-MS/MS metabolomics, starting with feature finding. See `metab/DESIGN.md`. |
 | `mzdata/` | Git submodule: our fork of [mzdata](https://github.com/mobiusklein/mzdata) ([mahogny/mzdata-fork](https://github.com/mahogny/mzdata-fork)), with native readers for vendor formats (Thermo RAW, Bruker TDF/TSF/BAF, Agilent, Waters, Shimadzu). Kept as its own repository so it can follow upstream. |
 | `MS_SOFTWARE_LANDSCAPE.md` | Survey of existing MS software, features and formats. |
 | `OPEN_SOURCE_GAPS.md` | Ranked gaps in open-source MS tooling; the priority list for this repository. |
@@ -27,8 +28,8 @@ path).
 
 ## Licences
 
-Each crate carries its own licence and notices: `dia/` is Apache-2.0 (see
-`dia/LICENSE` and `dia/NOTICE`), and `mzdata/` is Apache-2.0 as upstream.
+Each crate carries its own licence and notices: `dia/` and `metab/` are Apache-2.0 (see
+their `LICENSE` and `NOTICE`), and `mzdata/` is Apache-2.0 as upstream.
 Only OSI-approved licences that allow commercial use are used, for our code
 and for the third-party code, models and data we build on.
 
