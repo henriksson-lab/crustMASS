@@ -71,11 +71,16 @@ other restricted tools are used through their papers only.
 - Compare alignment with asari's mass tracks, which avoid per-sample
   feature lists.
 - Search: use precursor charge; GNPS/MoNA CC0/CC-BY subsets.
-- Validation against a MetaboLights dataset with known standards, and
-  against OpenMS FeatureFinderMetabo and asari output on the same files.
+- Gap filling aware of the detection limit (noise-level fills compress
+  fold changes; see BENCHMARK.md).
+- Benchmark MS2 annotation on a dataset with MS2 and named standards
+  (MTBLS733 is MS1 only).
 - Then formula annotation and annotation FDR (ROADMAP B2, B4).
 
 ## Validation
+
+- Benchmark against known standards (MTBLS733), with asari and OpenMS as
+  references: `BENCHMARK.md`.
 
 - Unit tests on synthetic traces and peaks (`cargo test -p massrust-metab`).
 - Test files under `/husky/temp/metab/` (downloaded from MetaboLights):
