@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["dia", "metab"]
+members = ["dia", "metab", "chemo"]
 # mzdata is a git submodule (the mahogny/mzdata-fork repository) with its own
 # workspace; crates here depend on it by path.
 exclude = ["mzdata"]

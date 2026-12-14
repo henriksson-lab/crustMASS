@@ -1,0 +1,18 @@
+[package]
+name = "massrust-chemo"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Multivariate statistics for any numeric matrix: preprocessing, PCA, PLS, OPLS"
+
+# No dependency on MS crates: chemo must stay separable from the rest of the
+# workspace.
+
+[lib]
+name = "chemo"
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1.0"

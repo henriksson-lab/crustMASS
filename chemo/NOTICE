@@ -1,0 +1,15 @@
+massrust-chemo
+Copyright 2026 Johan Henriksson
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The algorithms follow published descriptions; no third-party code is copied:
+  - NIPALS PCA and PLS with missing data: Wold et al. (2001), Nelson, Taylor
+    and MacGregor (1996).
+  - OPLS: Trygg and Wold, J. Chemometrics 2002.
+  - VIP4 for OPLS: Galindo-Prieto, Eriksson and Trygg, J. Chemometrics 2014.
+  - Probabilistic quotient normalisation: Dieterle et al., Anal. Chem. 2006.
+
+R ropls (Bioconductor, CeCILL licence) is used only as a black-box numerical
+reference, through tests/ropls/gen_fixtures.R. None of its code is ported, and
+the fixtures in tests/data are generated from synthetic data.
