@@ -171,9 +171,15 @@ pub fn select_2d(scans: &ScanSet, rt: f32, fragments: &[f32], weights: &[f32], p
     let mut score = vec![0f32; ns * nb];
     let mut grid = vec![0f32; ns * nb];
     let mut tmp = vec![0f32; ns * nb];
+    // mobility columns and scan rows holding points, so that the smoothing
+    // passes skip empty ones (exact: they contribute nothing)
+    let mut col_used = vec![false; nb];
+    let mut row_used = vec![false; ns];
     for (&mz, &w) in fragments.iter().zip(weights) {
         let tol = mz * p.ppm * 1e-6;
         grid.iter_mut().for_each(|v| *v = 0.0);
+        col_used.iter_mut().for_each(|v| *v = false);
+        row_used.iter_mut().for_each(|v| *v = false);
         let mut any = false;
         for (si, s) in range.clone().enumerate() {
             let end = scans.offsets[s + 1] as usize;
@@ -183,6 +189,8 @@ pub fn select_2d(scans: &ScanSet, rt: f32, fragments: &[f32], weights: &[f32], p
                 if m >= lo && m < hi {
                     let b = (((m - lo) / IM_BIN) as usize).min(nb - 1);
                     grid[si * nb + b] += scans.intensity[k];
+                    col_used[b] = true;
+                    row_used[si] = true;
                     any = true;
                 }
                 k += 1;
@@ -191,9 +199,11 @@ pub fn select_2d(scans: &ScanSet, rt: f32, fragments: &[f32], weights: &[f32], p
         if !any {
             continue;
         }
-        // smooth along retention time, then along mobility
-        for si in 0..ns as isize {
-            for b in 0..nb {
+        // smooth along retention time (columns with points), then along
+        // mobility (rows within the retention time kernel of a point)
+        tmp.iter_mut().for_each(|v| *v = 0.0);
+        for b in (0..nb).filter(|&b| col_used[b]) {
+            for si in 0..ns as isize {
                 let mut acc = 0.0;
                 for (t, kw) in kr.iter().enumerate() {
                     let j = si + t as isize - hr;
@@ -204,7 +214,12 @@ pub fn select_2d(scans: &ScanSet, rt: f32, fragments: &[f32], weights: &[f32], p
                 tmp[si as usize * nb + b] = acc;
             }
         }
-        for si in 0..ns {
+        let mut near = vec![false; ns];
+        for si in (0..ns).filter(|&si| row_used[si]) {
+            let (a, z) = ((si as isize - hr).max(0) as usize, ((si as isize + hr) as usize).min(ns - 1));
+            near[a..=z].iter_mut().for_each(|v| *v = true);
+        }
+        for si in (0..ns).filter(|&si| near[si]) {
             for b in 0..nb as isize {
                 let mut acc = 0.0;
                 for (t, kw) in km.iter().enumerate() {
@@ -213,7 +228,9 @@ pub fn select_2d(scans: &ScanSet, rt: f32, fragments: &[f32], weights: &[f32], p
                         acc += kw * tmp[si * nb + j as usize];
                     }
                 }
-                score[si * nb + b as usize] += w * acc.ln_1p();
+                if acc > 0.0 {
+                    score[si * nb + b as usize] += w * acc.ln_1p();
+                }
             }
         }
     }

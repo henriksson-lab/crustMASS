@@ -284,7 +284,7 @@ impl DiaRun {
                 // peak. Decoded in parallel: the reader is not `Clone`, so
                 // each of at most 16 contiguous parts opens its own.
                 let t = std::time::Instant::now();
-                let n = mzdata::io::tdf::TDFSpectrumReader::open_path(path).map_err(io::Error::other)?.len();
+                let n = mzdata::io::tdf::TDFSpectrumReader::new_without_checksum(path).map_err(io::Error::other)?.len();
                 let parts_n = 16.min(rayon::current_num_threads()).max(1);
                 let chunk = n.div_ceil(parts_n).max(1);
                 let parts: Vec<Vec<Scan>> = (0..n)
@@ -292,7 +292,7 @@ impl DiaRun {
                     .collect::<Vec<_>>()
                     .into_par_iter()
                     .map(|start| -> io::Result<Vec<Scan>> {
-                        let mut r = mzdata::io::tdf::TDFSpectrumReader::open_path(path).map_err(io::Error::other)?;
+                        let mut r = mzdata::io::tdf::TDFSpectrumReader::new_without_checksum(path).map_err(io::Error::other)?;
                         (start..(start + chunk).min(n))
                             .map(|i| {
                                 let s = r.get_spectrum_by_index(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("spectrum {i} unreadable")))?;

@@ -204,14 +204,36 @@ ported. DIA-NN is closed, so only its papers are used.
       the loss of separation: 1:1 5,745; 1:7 5,527; 1:65 4,260 (3,621
       without `im_spread`); the full library is about 1:660. RT
       residuals are not the cause (median 4.5 s, q95 15.5 s).
-    - Next: peak detection in retention time and mobility together
-      (mobilogram per fragment, co-apex in both dimensions), as alphaDIA
-      does, instead of a mobility-filtered retention time trace.
+    - Peak detection in retention time and mobility together
+      (`search::select_2d`: per-fragment grid of scans by 0.004 1/K0 bins,
+      separable Gaussian smoothing, 2D local maxima; features within
+      +-0.02 of the candidate's apex mobility): dilutions 1:1 6,484; 1:7
+      6,135; 1:65 4,804; with the combined initial score (below) 1:65
+      4,959.
+    - Full library with 2D detection (2026-12-14): calibration needed the
+      sample enlarged to 2.4M targets (204, then 531 identifications);
+      1,664 precursors and 628 protein groups at 1% FDR, 1,567 of them
+      among DIA-NN's 8,529; 2 h 6 min.
+    - `.d` loading is parallel (16 readers on contiguous parts): 53 s; 19
+      GB for the run, mostly 550M MS1 points with mobility.
+    - 2D scoring skips mobility columns without points, rows outside the
+      retention time kernel of a point and `ln_1p` of empty cells (exact:
+      identical results): the 1:65 library from 1,598 s to 737 s.
+    - mzdata `TDFSpectrumReader::new_without_checksum` (each of the 17
+      readers hashed the 1.8 GB `analysis.tdf_bin`).
+    - Open: better separation at low prevalence.
   - Second pass from a single run adds nothing (QE 54,247 to 53,785;
     Exploris 22,561 to 22,466): the refined library holds only that run's
     identifications. Its use is multi-run match-between-runs.
   - MLP training variance: adding one constant feature changed only the
     random initialisation and moved Astral A from 87,934 to 82,811
     precursors (on the 10% library the final counts agree within 0.2%).
-    Constant features are now left out of scoring. Averaging several
-    initialisations would make the result stable; not done yet.
+    Constant features are now left out of scoring, and each fold trains
+    an ensemble of 5 networks from different seeds with averaged logits
+    (`--mlp-ensemble`, `--mlp-seed`): Astral A single networks 85,227 and
+    82,829 (seeds 1, 2), ensembles 85,254 and 86,204 (seeds 1, 101).
+  - Initial score of the semi-supervised rounds: a fixed sum of
+    standardised features (`--initial-score combined`, default) instead
+    of the selection score. On timsTOF at 1:65 it keeps 49% of DIA-NN's
+    identifications above the 99.9th decoy percentile (selection score:
+    10%); Astral 10% library unchanged (8,739 vs 8,738).
