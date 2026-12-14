@@ -1,0 +1,7 @@
+# build output
+target/
+# third-party source clones used for reading and porting (not ours to redistribute here)
+ext/
+# Python caches
+__pycache__/
+*.pyc

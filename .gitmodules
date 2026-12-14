@@ -1,0 +1,3 @@
+[submodule "mzdata"]
+	path = mzdata
+	url = https://github.com/mahogny/mzdata-fork.git

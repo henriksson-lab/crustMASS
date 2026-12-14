@@ -1,0 +1,33 @@
+# crustMASS
+
+Open-source mass spectrometry software in Rust, for proteomics and
+metabolomics. Several related projects live here together for now, as they
+depend on each other; they may be split into separate repositories later.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `dia/` | `massrust-dia` (binary `massdia`): a library-free DIA proteomics engine. See `dia/DESIGN.md`. |
+| `mzdata/` | Git submodule: our fork of [mzdata](https://github.com/mobiusklein/mzdata) ([mahogny/mzdata-fork](https://github.com/mahogny/mzdata-fork)), with native readers for vendor formats (Thermo RAW, Bruker TDF/TSF/BAF, Agilent, Waters, Shimadzu). Kept as its own repository so it can follow upstream. |
+| `MS_SOFTWARE_LANDSCAPE.md` | Survey of existing MS software, features and formats. |
+| `OPEN_SOURCE_GAPS.md` | Ranked gaps in open-source MS tooling; the priority list for this repository. |
+| `PREDICTOR_LICENSES.md` | Licence audit of peptide property predictors and their weights. |
+
+## Building
+
+```
+git clone --recurse-submodules git@github.com:henriksson-lab/crustMASS.git
+cd crustMASS
+cargo build --release
+```
+
+The crates form one Cargo workspace (`mzdata` is excluded from it and used by
+path).
+
+## Licences
+
+Each crate carries its own licence and notices: `dia/` is Apache-2.0 (see
+`dia/LICENSE` and `dia/NOTICE`), and `mzdata/` is Apache-2.0 as upstream.
+Only OSI-approved licences that allow commercial use are used, for our code
+and for the third-party code, models and data we build on.

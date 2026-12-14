@@ -1,0 +1,44 @@
+massrust-dia
+Copyright 2026 Johan Henriksson
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software and designs derived from the following
+works, each licensed under the Apache License, Version 2.0, and each
+"Copyright 2020 MannLabs". The derived files were modified: they are
+re-implementations in Rust, not copies.
+
+alphadia-search-rs (https://github.com/MannLabs/alphadia-search-rs)
+  - src/search.rs: peak group candidate selection (Gaussian kernel, dense
+    XIC, weighted log dot product score, local maxima, peak separation)
+    and its default parameters, ported from `peak_group_selection`.
+  - src/pipeline.rs: exclusion of fragments b1, b2, y1, y2 from
+    candidate selection.
+
+alphaDIA (https://github.com/MannLabs/alphadia)
+  - src/library.rs: default library parameters (enzyme, missed
+    cleavages, length, charge and m/z ranges, modifications).
+  - src/speclib.rs: decoys reuse their target's predictions.
+  - src/mlp.rs, src/pipeline.rs: design of the target-decoy classifier
+    (fully connected network trained with binary cross-entropy and Adam).
+
+alphabase (https://github.com/MannLabs/alphabase)
+  - src/digest.rs: trypsin cleavage rules and initiator methionine
+    handling.
+  - src/decoy.rs: decoy generation (the substitution table of
+    `DIANNDecoyGenerator`).
+  - src/peptide.rs: the `Name@Site` modification notation.
+
+AlphaPeptDeep (https://github.com/MannLabs/alphapeptdeep)
+  - src/predict.rs: input encoding of the MS2, RT and CCS models.
+  - tools/export_peptdeep.py: exports the pretrained AlphaPeptDeep models
+    to ONNX using peptdeep's own classes.
+  - The pretrained model weights (pretrained_models_v3.zip) and ONNX files
+    exported from them are AlphaPeptDeep's work. They are not part of this
+    repository; whoever distributes them must include the AlphaPeptDeep
+    license with them.
+
+The decoy method is described in Demichev et al., "DIA-NN: neural
+networks and interference correction enable deep proteome coverage in
+high throughput", Nature Methods 17, 41-44 (2020). No DIA-NN source code,
+binaries or data were used.
