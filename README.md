@@ -31,3 +31,5 @@ Each crate carries its own licence and notices: `dia/` is Apache-2.0 (see
 `dia/LICENSE` and `dia/NOTICE`), and `mzdata/` is Apache-2.0 as upstream.
 Only OSI-approved licences that allow commercial use are used, for our code
 and for the third-party code, models and data we build on.
+
+See `ROADMAP.md` for workstreams and the rules for parallel sessions.
