@@ -7,9 +7,20 @@ formulas, isotope patterns, decomposition, Kind and Fiehn rules) and
 
 ## Method
 
-Candidates are computed per adduct hypothesis: the feature's adduct when
-adduct grouping gave one, else [M+H]+ / [M-H]- (or all common adducts with
-`all_adducts`); the charge comes from `Feature::charge`.
+Candidates are computed per adduct hypothesis, with the charge from
+`Feature::charge`. A feature outside an adduct group gets [M+H]+ / [M-H]-
+(or all common adducts with `all_adducts`). A feature in an adduct group
+(`annotate_formulas`, `group_queries`; default, `--no-group` to turn off)
+gets every ion type that a reading of the group gives it, plus
+[M+H]+ / [M-H]-. A reading is a neutral mass, from one member under one
+adduct, that explains two or more members (each taking its nearest adduct
+within 10 ppm). The other members are partners: each one whose m/z a
+common adduct of the candidate formula explains adds a likelihood-ratio
+term (see the module documentation). Grouping alone picks one reading, and
+when that reading is wrong it removed the true formula; now the readings
+compete on isotopes, MS2, prior and partner masses. Without grouping
+(`--no-group`, or `feature_query` alone), only the adduct from grouping is
+used.
 
 1. **Candidates:** decomposition of the neutral mass within `ppm` over the
    chosen elements (default CHNOPS; `ElementSet::all()` adds F 12, Cl 6,
@@ -128,6 +139,9 @@ bias; "bias 1" uses the theoretical ratios.
 | mass + isotopes (bias 1) | 72.4 / 86.2 / 86.2 | 65.6 / 82.4 / 86.4 | 20.0 / 38.6 / 68.4 | 6.4 / 18.0 / 40.8 | 5.7 / 15.4 / 31.7 | 22.9 / 37.6 / 58.1 | 90 |
 | mass + isotopes (bias 1) + prior | 82.8 / 86.2 / 86.2 | 78.4 / 85.6 / 90.4 | 48.1 / 66.3 / 83.2 | 34.3 / 55.8 / 75.1 | 32.5 / 52.8 / 67.5 | 47.7 / 64.9 / 79.6 | 90 |
 | mass + isotopes (feature heights) + prior | 82.8 / 86.2 / 89.7 | 68.8 / 80.8 / 87.2 | 43.2 / 55.8 / 64.6 | 32.6 / 40.8 / 54.9 | 14.6 / 26.8 / 48.8 | 41.1 / 51.9 / 63.8 | 89 |
+| mass + prior + adduct group | 79.3 / 100.0 / 100.0 | 76.0 / 93.6 / 97.6 | 47.0 / 69.1 / 90.2 | 31.8 / 44.2 / 61.4 | 19.5 / 26.8 / 44.7 | 44.0 / 60.3 / 76.2 | 25 |
+| mass + isotopes + prior, group readings, no partner term | 86.2 / 96.6 / 96.6 | 83.2 / 96.8 / 97.6 | 67.7 / 85.6 / 95.1 | 58.8 / 74.2 / 92.3 | 40.7 / 58.5 / 78.0 | 64.0 / 80.3 / 92.1 | 27 |
+| mass + isotopes + prior + adduct group (default) | 86.2 / 96.6 / 96.6 | 83.2 / 96.8 / 97.6 | 68.1 / 86.0 / 94.7 | 59.2 / 76.0 / 91.8 | 39.8 / 61.0 / 78.9 | 64.2 / 81.3 / 91.9 | 27 |
 
 #### m/z corrected by -1.7 ppm
 
@@ -140,6 +154,9 @@ bias; "bias 1" uses the theoretical ratios.
 | mass + isotopes (bias 1) | 72.4 / 86.2 / 86.2 | 64.0 / 80.8 / 85.6 | 24.2 / 41.8 / 68.8 | 9.9 / 20.6 / 42.5 | 13.8 / 23.6 / 42.3 | 26.4 / 40.5 / 60.3 | 86 |
 | mass + isotopes (bias 1) + prior | 82.8 / 86.2 / 86.2 | 76.0 / 84.0 / 88.8 | 47.4 / 66.7 / 82.8 | 30.9 / 59.7 / 76.4 | 34.1 / 54.5 / 74.8 | 46.3 / 66.2 / 80.8 | 86 |
 | mass + isotopes (feature heights) + prior | 82.8 / 86.2 / 89.7 | 71.2 / 80.0 / 86.4 | 39.6 / 54.7 / 64.9 | 30.5 / 42.5 / 57.1 | 24.4 / 33.3 / 55.3 | 41.1 / 53.0 / 65.4 | 82 |
+| mass + prior + adduct group | 79.3 / 96.6 / 100.0 | 77.6 / 90.4 / 96.8 | 50.9 / 68.8 / 89.8 | 32.2 / 48.9 / 66.5 | 26.8 / 39.0 / 52.0 | 46.9 / 62.8 / 78.6 | 19 |
+| mass + isotopes + prior, group readings, no partner term | 82.8 / 96.6 / 96.6 | 81.6 / 92.8 / 96.8 | 62.1 / 86.0 / 95.1 | 55.4 / 75.5 / 92.3 | 48.0 / 62.6 / 85.4 | 61.8 / 80.8 / 93.1 | 22 |
+| mass + isotopes + prior + adduct group (default) | 86.2 / 96.6 / 96.6 | 80.8 / 92.8 / 96.8 | 62.5 / 86.7 / 95.1 | 57.1 / 76.8 / 92.3 | 49.6 / 67.5 / 87.8 | 62.6 / 82.1 / 93.5 | 22 |
 
 #### True ion given (m/z corrected by -1.7 ppm)
 
@@ -161,6 +178,12 @@ Reading:
 - **Prior plus isotopes:** 59-61% top-1, 85% top-10, and 64% / 82% / 94%
   with the true ion given. The gain from the isotope score with the prior
   in place is about +16 points top-1 (43 to 59) and +15 points top-10.
+- **Adduct group:** scoring every group reading recovers almost all of
+  the loss from wrong adducts: 62.6% / 82.1% / 93.5% at -1.7 ppm against
+  64.3% / 82.3% / 93.7% with the true ion given, and the true formula is
+  missing from the candidates for 22 standards instead of 84. Nearly all
+  of the gain is from the readings; the partner term adds about 1 point
+  top-1 and top-3 (both at the default weight 1, noise 0.1).
 - The -1.7 ppm correction helps above 500 Da (43% against 36% top-1), where
   more candidates crowd the window.
 
@@ -240,10 +263,11 @@ fragment-level features.
   losses, losses between fragments, consistency between fragments). This is
   where tree-based and learned methods gain. Scoring only the 300 best
   candidates by MS1 can drop the true formula when the prior misranks it.
-- **Adducts:** a wrong adduct from grouping removes the true formula (66
-  of 449 grouped standards). Scoring the grouped adduct together with
-  [M+H]+, or using the whole adduct group (several ions constrain one
-  neutral formula), would help.
+- **Adducts:** solved for the common adduct list by scoring every group
+  reading (above). Ions outside `adducts::common` (e.g. in-source
+  fragments such as [M+H-H2O]+ as the only ion) are still missed. Members'
+  isotope patterns and MS2 are not yet pooled over the group: only their
+  m/z enters the partner term.
 - **High masses** with all optional elements: enumeration above 800 Da
   runs to hundreds of thousands of candidates. Element detection from
   isotopes for F and I is impossible (monoisotopic), so the caps or

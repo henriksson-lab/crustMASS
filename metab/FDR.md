@@ -282,11 +282,13 @@ q <= 0.1 and 0.2).
   energies, labs) and one decoy per spectrum. Competition is per query, so
   this is balanced, but compound-level FDR (several features, one
   compound) is not estimated.
-- q-values are computed per run and polarity in `massmetab search`. With
-  about 100 annotated features per run, the +1 correction makes q <= 0.01
-  unreachable (ENTACT, MTBLS66 004). `annotate::search_features` and
-  `assign_q_values` can pool runs; a study-level option in the CLI (or
-  q-values after alignment) is still to do.
+- With about 100 annotated features per run, the +1 correction makes
+  q <= 0.01 unreachable for a single run (ENTACT, MTBLS66 004).
+  `massmetab search` therefore takes several runs and pools their
+  features for q-values (both polarities together; `--per-run` for the
+  old behaviour). Pooling is over features, so one compound seen in many
+  runs counts many times; q-values per consensus feature after alignment
+  are still to do.
 - The ENTACT benchmark covers only 3 of 20 CE30 runs (MassIVE rate limits);
   rerun `fdr_lcms` when the rest are downloaded. The recurring-background
   lower bound needs more runs.

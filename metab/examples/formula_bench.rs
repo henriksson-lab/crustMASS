@@ -287,29 +287,37 @@ fn mtbls733(raw: &Path, standards: &Path, calib: Option<&Path>) -> std::io::Resu
         iso_mz: false,
         ..qehf.clone()
     };
-    let settings: Vec<(&str, FormulaParams, bool)> = vec![
-        ("mass", np(&mass), false),
-        ("mass + prior", mass.clone(), false),
-        ("mass + isotopes", np(&qehf), false),
-        ("mass + isotopes (bias 1)", np(&base), false),
-        ("mass + isotopes + prior", qehf.clone(), false),
-        ("mass + isotopes (bias 1) + prior", base.clone(), false),
-        ("mass + isotopes (feature heights) + prior", fh, false),
-        ("mass + isotopes + prior, true ion", qehf.clone(), true),
+    let nogroup = |p: &FormulaParams| FormulaParams { group: false, ..p.clone() };
+    let readings_only = FormulaParams { group_weight: 0.0, ..qehf.clone() };
+    // mode 0: the grouped adduct only; 1: the true ion; 2: adduct group readings and partners
+    let settings: Vec<(&str, FormulaParams, u8)> = vec![
+        ("mass", np(&mass), 0),
+        ("mass + prior", mass.clone(), 0),
+        ("mass + isotopes", np(&qehf), 0),
+        ("mass + isotopes (bias 1)", np(&base), 0),
+        ("mass + isotopes + prior", qehf.clone(), 0),
+        ("mass + isotopes (bias 1) + prior", base.clone(), 0),
+        ("mass + isotopes (feature heights) + prior", fh, 0),
+        ("mass + isotopes + prior, group readings without partner term", readings_only, 2),
+        ("mass + isotopes + prior + adduct group", qehf.clone(), 2),
+        ("mass + prior + adduct group", mass.clone(), 2),
+        ("mass + isotopes + prior, true ion", nogroup(&qehf), 1),
     ];
     for shift in [0.0, -1.7] {
-        for (label, p, oracle) in &settings {
-            if shift == 0.0 && *oracle {
+        let shifted_all: Vec<Feature> = features.iter().map(|f| shifted(f, shift)).collect();
+        for (label, p, mode) in &settings {
+            if shift == 0.0 && *mode == 1 {
                 continue;
             }
             let t = Instant::now();
+            let group_q = if *mode == 2 { formula_score::group_queries(&shifted_all, &run, p) } else { Vec::new() };
             let ranks: Vec<(Option<usize>, f64, usize)> = matched
                 .par_iter()
                 .map(|&(si, fi)| {
                     let s = &stds[si];
-                    let f = shifted(&features[fi], shift);
-                    let mut q: Query = feature_query(&f, &run, p);
-                    if *oracle {
+                    let f = &shifted_all[fi];
+                    let mut q: Query = if *mode == 2 { group_q[fi].clone() } else { feature_query(f, &run, p) };
+                    if *mode == 1 {
                         q.ions = vec![IonType::parse(&s.ion).unwrap()];
                     }
                     let h = score_query(&q, p);
@@ -573,6 +581,7 @@ fn massbank(msp: &Path, n_test: usize, n_tune: usize) -> std::io::Result<()> {
                     ions: vec![ion],
                     isotopes: None,
                     ms2: e.peaks().collect(),
+                    partners: Vec::new(),
                 };
                 let h = score_query(&q, p);
                 (rank_of(&h, &f), f.mass(), h.len())

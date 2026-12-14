@@ -322,13 +322,14 @@ pub fn assign_q_values(hits: &mut [FeatureHits], fdr: FdrMethod) -> QValues {
 pub fn write_header(w: &mut impl Write) -> io::Result<()> {
     writeln!(
         w,
-        "feature_id\tpolarity\tmz\trt\tscan_rt\trank\tsimilarity\tmatched_peaks\tprecursor_ppm\tq_value\tdecoy_similarity\tlibrary_id\tname\tadduct\tformula\tinchikey\tlibrary_precursor_mz\tinstrument_type\tlicence"
+        "run\tfeature_id\tpolarity\tmz\trt\tscan_rt\trank\tsimilarity\tmatched_peaks\tprecursor_ppm\tq_value\tdecoy_similarity\tlibrary_id\tname\tadduct\tformula\tinchikey\tlibrary_precursor_mz\tinstrument_type\tlicence"
     )
 }
 
 /// One row per match; feature ids are `first_id + feature index`, as in
-/// `features.tsv`. q-value and decoy similarity are empty without decoys.
-pub fn write_rows(w: &mut impl Write, matches: &[Match], features: &[Feature], run: &LcmsRun, library: &Library, first_id: usize) -> io::Result<()> {
+/// `features.tsv`; `label` names the run (first column). q-value and decoy
+/// similarity are empty without decoys.
+pub fn write_rows(w: &mut impl Write, matches: &[Match], features: &[Feature], run: &LcmsRun, library: &Library, first_id: usize, label: &str) -> io::Result<()> {
     let t = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let num = |x: f64, d: usize| if x.is_nan() { String::new() } else { format!("{x:.d$}") };
     for m in matches {
@@ -336,7 +337,8 @@ pub fn write_rows(w: &mut impl Write, matches: &[Match], features: &[Feature], r
         let e = &library.entries[m.entry];
         writeln!(
             w,
-            "{}\t{}\t{:.5}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{:.5}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            t(label),
             first_id + m.feature,
             run.polarity,
             f.mz(),
@@ -444,9 +446,9 @@ mod tests {
             assert_eq!(library.entries[m[0].entry].id, "pos");
             assert_eq!(m[0].q_value, 1.0);
             let mut w = Vec::new();
-            write_rows(&mut w, &m, &features, &run, &library, 1).unwrap();
+            write_rows(&mut w, &m, &features, &run, &library, 1, "run").unwrap();
             let line = String::from_utf8(w).unwrap();
-            assert_eq!(line.split('\t').nth(9), Some("1.00000"));
+            assert_eq!(line.split('\t').nth(10), Some("1.00000"));
         }
     }
 

@@ -36,6 +36,15 @@
 //!   against the other candidates at their mass (`examples/formula_bench.rs
 //!   prior`; MassBank CC0 and CC BY compounds outside the evaluation sets).
 //!
+//! - **adduct group:** for a feature in an adduct group, each other member
+//!   whose m/z some common adduct of the candidate formula explains adds
+//!   `group_weight ln(1 + (1 - e) / e exp(-0.5 (ppm / sd)^2))` (best
+//!   adduct; `e` = `group_noise`, `sd` = `mass_sd_ppm` times sqrt 2). The
+//!   feature is scored under every ion type that a consistent reading of
+//!   the group gives it (a neutral mass explaining two or more members),
+//!   plus [M+H]+ / [M-H]-, so a wrong adduct from grouping no longer
+//!   removes the true formula: the readings compete on the evidence.
+//!
 //! Before scoring, raw isotopes prune the candidates: the observed M+2 (or
 //! its detection limit) bounds the Cl, Br, S and Si counts, and candidates
 //! whose M+1 / M is far from the observed one are dropped (Kind and Fiehn
@@ -243,6 +252,14 @@ pub struct FormulaParams {
     pub max_candidates: usize,
     /// Weights of the formula prior ([`prior_features`]); `None`: no prior.
     pub prior: Option<Vec<f64>>,
+    /// Use the other members of the feature's adduct group
+    /// ([`annotate_formulas`] and [`group_queries`]).
+    pub group: bool,
+    /// m/z tolerance of the group readings, ppm.
+    pub group_ppm: f64,
+    /// Probability that a group member is unrelated to the candidate.
+    pub group_noise: f64,
+    pub group_weight: f64,
 }
 
 impl Default for FormulaParams {
@@ -278,6 +295,10 @@ impl Default for FormulaParams {
             ms2_max_candidates: 300,
             max_candidates: 5000,
             prior: Some(PRIOR_WEIGHTS.to_vec()),
+            group: true,
+            group_ppm: 10.0,
+            group_noise: 0.1,
+            group_weight: 1.0,
         }
     }
 }
@@ -314,6 +335,16 @@ pub struct Query {
     pub isotopes: Option<IsotopeObs>,
     /// MS2 centroids (m/z ascending).
     pub ms2: Vec<(f64, f32)>,
+    /// Other ions of the same compound (adduct group members).
+    pub partners: Vec<Partner>,
+}
+
+/// Another ion of the query's compound, of unknown ion type.
+#[derive(Debug, Clone)]
+pub struct Partner {
+    pub mz: f64,
+    /// Ion types it may be.
+    pub ions: Vec<IonType>,
 }
 
 /// Number of prior features.
@@ -403,6 +434,9 @@ pub struct FormulaHit {
     pub ms2_n_explained: usize,
     pub ms2_n_peaks: usize,
     pub prior_score: f64,
+    /// Adduct group term, and the partners it explains.
+    pub group_score: f64,
+    pub n_group: usize,
 }
 
 fn norm_cdf(x: f64) -> f64 {
@@ -627,7 +661,128 @@ pub fn feature_query(f: &Feature, run: &LcmsRun, p: &FormulaParams) -> Query {
         ions,
         isotopes,
         ms2,
+        partners: Vec::new(),
     }
+}
+
+/// Common adducts of a polarity as ion types of signed charge `z`.
+fn ion_types(pol: i8, z: i32) -> Vec<IonType> {
+    adducts::common(pol)
+        .iter()
+        .filter(|a| a.charge as i32 == z)
+        .filter_map(|a| IonType::parse(a.name))
+        .collect()
+}
+
+/// Queries for all features. With `group`, a feature of an adduct group
+/// gets the other members as partners and, as ion types, every adduct
+/// that a reading of the group assigns to it (a neutral mass from one
+/// member and adduct explaining two or more members, each member taking
+/// its nearest adduct within `group_ppm`), plus [M+H]+ / [M-H]- (all
+/// common adducts with `all_adducts`).
+pub fn group_queries(features: &[Feature], run: &LcmsRun, p: &FormulaParams) -> Vec<Query> {
+    let pol: i8 = if run.polarity < 0 { -1 } else { 1 };
+    let mut groups: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    if p.group {
+        for (i, f) in features.iter().enumerate() {
+            if let Some(a) = &f.adduct {
+                groups.entry(a.group).or_default().push(i);
+            }
+        }
+    }
+    let common = adducts::common(pol);
+    let charge_ok = |f: &Feature, a: &adducts::Adduct| f.charge == 0 || f.charge == a.charge.unsigned_abs() as i32;
+    // per feature: ion names from group readings
+    let mut readings: Vec<Vec<&'static str>> = vec![Vec::new(); features.len()];
+    for members in groups.values() {
+        for &i in members {
+            for a in common.iter().filter(|a| charge_ok(&features[i], a)) {
+                let m = a.mass(features[i].mz());
+                if m <= 0.0 {
+                    continue;
+                }
+                let tol = m * p.group_ppm * 1e-6;
+                let fit: Vec<(usize, &'static str)> = members
+                    .iter()
+                    .filter_map(|&j| {
+                        common
+                            .iter()
+                            .filter(|b| charge_ok(&features[j], b))
+                            .map(|b| (b, (b.mass(features[j].mz()) - m).abs()))
+                            .filter(|x| x.1 <= tol)
+                            .min_by(|x, y| x.1.total_cmp(&y.1))
+                            .map(|(b, _)| (j, b.name))
+                    })
+                    .collect();
+                if fit.len() >= 2 {
+                    for (j, name) in fit {
+                        if !readings[j].contains(&name) {
+                            readings[j].push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    features
+        .par_iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut q = feature_query(f, run, p);
+            let Some(a) = f.adduct.as_ref().filter(|_| p.group) else { return q };
+            let z = q.charge;
+            let mut ions: Vec<IonType> = if p.all_adducts { ion_types(pol, z) } else { vec![IonType::protonated(z)] };
+            for name in &readings[i] {
+                if let Some(t) = IonType::parse(name) {
+                    if !ions.iter().any(|x| x.name == t.name) {
+                        ions.push(t);
+                    }
+                }
+            }
+            q.ions = ions;
+            q.partners = groups[&a.group]
+                .iter()
+                .filter(|&&j| j != i)
+                .map(|&j| {
+                    let g = &features[j];
+                    Partner {
+                        mz: g.mz(),
+                        ions: ion_types(pol, g.charge.max(1) * pol as i32),
+                    }
+                })
+                .collect();
+            q
+        })
+        .collect()
+}
+
+/// Adduct group term of a neutral formula: (score, partners explained).
+fn group_score(f: &Formula, partners: &[Partner], p: &FormulaParams) -> (f64, usize) {
+    let gain = (1.0 - p.group_noise) / p.group_noise;
+    let sd = p.mass_sd_ppm * std::f64::consts::SQRT_2;
+    let (mut s, mut n) = (0.0, 0);
+    for q in partners {
+        let best = q
+            .ions
+            .iter()
+            .filter_map(|t| {
+                let fi = t.ion_formula(f);
+                if !fi.is_valid() {
+                    return None;
+                }
+                let th = fi.ion_mz(t.charge);
+                Some(((q.mz - th) / th * 1e6).abs())
+            })
+            .min_by(|a, b| a.total_cmp(b));
+        if let Some(e) = best {
+            let t = (1.0 + gain * (-0.5 * (e / sd).powi(2)).exp()).ln();
+            s += t;
+            if e <= 3.0 * sd {
+                n += 1;
+            }
+        }
+    }
+    (s * p.group_weight, n)
 }
 
 /// M+1 / M of a formula: the sum over elements of count times the
@@ -762,6 +917,7 @@ pub fn score_query(q: &Query, p: &FormulaParams) -> Vec<FormulaHit> {
                 (iso_score, iso_mz_score, n_iso) = isotope_score(obs, &ratios, &spacing, p);
             }
             let prior_score = p.prior.as_ref().map_or(0.0, |w| prior_score(f, w));
+            let (group_score, n_group) = if q.partners.is_empty() { (0.0, 0) } else { group_score(f, &q.partners, p) };
             FormulaHit {
                 feature: 0,
                 rank: 0,
@@ -771,7 +927,7 @@ pub fn score_query(q: &Query, p: &FormulaParams) -> Vec<FormulaHit> {
                 ion_formula: *fi,
                 ion_mz: fi.ion_mz(ion.charge),
                 ppm: *ppm,
-                score: mass_score + iso_score + iso_mz_score + prior_score,
+                score: mass_score + iso_score + iso_mz_score + prior_score + group_score,
                 mass_score,
                 iso_score,
                 iso_mz_score,
@@ -781,6 +937,8 @@ pub fn score_query(q: &Query, p: &FormulaParams) -> Vec<FormulaHit> {
                 ms2_n_explained: 0,
                 ms2_n_peaks: 0,
                 prior_score,
+                group_score,
+                n_group,
             }
         })
         .collect();
@@ -825,11 +983,10 @@ pub fn score_query(q: &Query, p: &FormulaParams) -> Vec<FormulaHit> {
 
 /// Rank candidate formulas for each feature; the `top_k` best per feature.
 pub fn annotate_formulas(features: &[Feature], run: &LcmsRun, params: &FormulaParams) -> Vec<FormulaHit> {
-    features
-        .par_iter()
+    group_queries(features, run, params)
+        .into_par_iter()
         .enumerate()
-        .flat_map_iter(|(i, f)| {
-            let q = feature_query(f, run, params);
+        .flat_map_iter(|(i, q)| {
             let mut h = score_query(&q, params);
             h.truncate(params.top_k);
             for x in h.iter_mut() {
@@ -844,7 +1001,7 @@ pub fn annotate_formulas(features: &[Feature], run: &LcmsRun, params: &FormulaPa
 pub fn write_header(w: &mut impl Write) -> io::Result<()> {
     writeln!(
         w,
-        "feature_id\tmz\trt\tcharge\trank\tformula\tion\tion_formula\tion_mz\tppm\tscore\tmass_score\tiso_score\tiso_mz_score\tn_iso\tms2_score\tms2_explained\tms2_n_explained\tms2_n_peaks\tprior_score\tn_candidates"
+        "feature_id\tmz\trt\tcharge\trank\tformula\tion\tion_formula\tion_mz\tppm\tscore\tmass_score\tiso_score\tiso_mz_score\tn_iso\tms2_score\tms2_explained\tms2_n_explained\tms2_n_peaks\tprior_score\tgroup_score\tn_group\tn_candidates"
     )
 }
 
@@ -855,7 +1012,7 @@ pub fn write_rows(w: &mut impl Write, hits: &[FormulaHit], features: &[Feature],
         let f = &features[h.feature];
         writeln!(
             w,
-            "F{}\t{:.5}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{:.5}\t{:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{}",
+            "F{}\t{:.5}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{:.5}\t{:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}",
             first_id + h.feature,
             f.mz(),
             f.rt(),
@@ -876,6 +1033,8 @@ pub fn write_rows(w: &mut impl Write, hits: &[FormulaHit], features: &[Feature],
             h.ms2_n_explained,
             h.ms2_n_peaks,
             h.prior_score,
+            h.group_score,
+            h.n_group,
             h.n_candidates,
         )?;
     }
@@ -978,6 +1137,7 @@ mod tests {
             ions: vec![ion],
             isotopes: Some(synthetic_obs(&fi, 1, 3, 1.0)),
             ms2: vec![],
+            partners: Vec::new(),
         };
         let p = FormulaParams {
             elements: ElementSet::all(),
@@ -991,6 +1151,34 @@ mod tests {
         q2.isotopes = None;
         let h2 = score_query(&q2, &p);
         assert!(h2.iter().position(|x| x.formula == m).unwrap() > 0);
+    }
+
+    #[test]
+    fn adduct_group_partner_favours_consistent_reading() {
+        // hexose seen as [M+Na]+ and [M+K]+; the [M+Na]+ feature read as
+        // [M+H]+ gives a C8H? formula that explains no partner
+        let m = f("C6H12O6");
+        let na = IonType::parse("[M+Na]+").unwrap();
+        let k = IonType::parse("[M+K]+").unwrap();
+        let mz = na.ion_formula(&m).ion_mz(1);
+        let q = Query {
+            mz,
+            charge: 1,
+            ions: vec![IonType::protonated(1), na.clone()],
+            isotopes: None,
+            ms2: vec![],
+            partners: vec![Partner {
+                mz: k.ion_formula(&m).ion_mz(1),
+                ions: vec![IonType::protonated(1), na, k],
+            }],
+        };
+        let p = FormulaParams { prior: None, ..Default::default() };
+        let h = score_query(&q, &p);
+        assert_eq!(h[0].formula, m, "{:?}", h.iter().take(3).map(|x| (x.formula.hill(), x.ion.clone())).collect::<Vec<_>>());
+        assert_eq!(h[0].ion, "[M+Na]+");
+        assert_eq!(h[0].n_group, 1);
+        assert!(h[0].group_score > 2.0, "{}", h[0].group_score);
+        assert!(h.iter().filter(|x| x.ion == "[M+H]+").all(|x| x.n_group == 0));
     }
 
     #[test]
@@ -1023,6 +1211,7 @@ mod tests {
             ions: vec![ion],
             isotopes: None,
             ms2: vec![(frag("C6H11O5"), 100.0), (frag("C6H9O4"), 50.0), (frag("C5H7O3"), 30.0), (frag("C3H5O2"), 20.0)],
+            partners: Vec::new(),
         };
         let p = FormulaParams::default();
         let h = score_query(&q, &p);
@@ -1041,12 +1230,13 @@ mod tests {
             ions: vec![IonType::protonated(1)],
             isotopes: None,
             ms2: vec![],
+            partners: Vec::new(),
         };
         let h = score_query(&q, &FormulaParams::default());
         assert_eq!(h[0].rank, 1);
         let mut buf = Vec::new();
         write_header(&mut buf).unwrap();
         let ncol = String::from_utf8(buf).unwrap().trim_end().split('\t').count();
-        assert_eq!(ncol, 21);
+        assert_eq!(ncol, 23);
     }
 }

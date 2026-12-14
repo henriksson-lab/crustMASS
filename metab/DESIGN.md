@@ -79,7 +79,8 @@ other restricted tools are used through their papers only.
     naive): decoy spectra built from the cleaned target spectrum (naive,
     spectrum-based as Scheubert et al. 2017, or mirror: neutral losses as
     fragments), same precursor and entropy; target-decoy competition with
-    the +1 correction gives q-values. Calibrated at the formula level on
+    the +1 correction gives q-values, pooled over all runs given to
+    `massmetab search`. Calibrated at the formula level on
     MassBank-vs-MassBank and on EPA ENTACT mixtures, but not at the
     structure level: isomers dominate the wrong hits (`FDR.md`).
 11. **Formulas** (`formula.rs`, `formula_score.rs`, `massmetab
@@ -88,16 +89,17 @@ other restricted tools are used through their papers only.
     rules), scored on mass error, isotope pattern (extracted from the raw
     scans, with an instrument isotope-ratio bias), MS2 fragments explained
     by subformulas, and a linear formula prior fitted to CC0/CC-BY MassBank
-    formulas. No fragmentation trees. Evaluation in `FORMULA.md`: 61% top-1
-    and 85% top-10 on the MTBLS733 standards from MS1, and 68% top-1 on
-    MassBank spectra from MS2.
+    formulas, and for adduct-group members every ion type that a reading
+    of the group allows, with the other members' m/z as evidence. No
+    fragmentation trees. Evaluation in `FORMULA.md`: 63-64% top-1 and 92-94%
+    top-10 on the MTBLS733 standards from MS1 (close to the 64% / 94%
+    with the true ion given), and 68% top-1 on MassBank spectra from MS2.
 
 ## Next
 
-- FDR: model isomer confusion (structure-level FDR); pool q-values across
-  a study in the CLI; more ENTACT runs (`FDR.md`).
-- Formulas: use the whole adduct group rather than one grouped adduct
-  (wrong adducts lose the true formula for ~10% of the standards);
+- FDR: model isomer confusion (structure-level FDR); q-values per
+  consensus feature after alignment (`FDR.md`).
+- Formulas: pool members' isotope patterns and MS2 over the adduct group;
   estimate the isotope bias per run; fragment-level plausibility in the
   MS2 score.
 

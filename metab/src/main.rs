@@ -137,12 +137,18 @@ enum Cmd {
         /// value repeats). Q Exactive HF centroids: 0.91,0.81,0.80.
         #[arg(long, value_delimiter = ',', default_value = "1.0")]
         iso_bias: Vec<f64>,
+        /// Score each feature alone: only its adduct from grouping (or
+        /// [M+H]+ / [M-H]-), without the other members of its adduct group.
+        #[arg(long)]
+        no_group: bool,
     },
     /// Find features and search their MS2 scans against a spectral library
-    /// (Flash entropy search).
+    /// (Flash entropy search). With several inputs, q-values are estimated
+    /// over the features of all runs together (see --per-run).
     Search {
-        /// Thermo .raw or centroided mzML.
-        input: PathBuf,
+        /// Thermo .raw or centroided mzML files.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
         /// Library: MSP file, MassBank record, or MassBank-data directory.
         #[arg(short, long)]
         library: PathBuf,
@@ -185,6 +191,10 @@ enum Cmd {
         /// Seed for the decoy spectra.
         #[arg(long, default_value_t = 0x5EED_DEC0)]
         decoy_seed: u64,
+        /// Estimate q-values per run (and polarity) instead of pooling all
+        /// runs.
+        #[arg(long)]
+        per_run: bool,
     },
 }
 
@@ -240,13 +250,13 @@ fn main() -> std::io::Result<()> {
                 next_group += s.groups;
             }
         }
-        Cmd::Formulas { input, out, ppm, elements, top, feature_ppm, ms2_ppm, all_adducts, no_isotopes, no_ms2, ms2_only, iso_bias } => {
+        Cmd::Formulas { input, out, ppm, elements, top, feature_ppm, ms2_ppm, all_adducts, no_isotopes, no_ms2, ms2_only, iso_bias, no_group } => {
             use massrust_metab::formula::ElementSet;
             use massrust_metab::formula_score::{self, FormulaParams};
             let Some(elements) = ElementSet::parse(&elements) else {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad element set {elements:?}")));
             };
-            let fp = FormulaParams { ppm, elements, top_k: top, all_adducts, isotopes: !no_isotopes, ms2: !no_ms2, ms2_ppm, iso_bias, ..Default::default() };
+            let fp = FormulaParams { ppm, elements, top_k: top, all_adducts, isotopes: !no_isotopes, ms2: !no_ms2, ms2_ppm, iso_bias, group: !no_group, ..Default::default() };
             let mut p = FeatureParams::new();
             p.traces.ppm = feature_ppm;
             p.isotopes.ppm = feature_ppm;
@@ -284,7 +294,7 @@ fn main() -> std::io::Result<()> {
             }
         }
         Cmd::Search {
-            input,
+            inputs,
             library,
             out,
             ppm,
@@ -298,6 +308,7 @@ fn main() -> std::io::Result<()> {
             fdr,
             max_q,
             decoy_seed,
+            per_run,
         } => {
             use massrust_metab::annotate::{self, AnnotateParams, LibraryIndex};
             use massrust_metab::decoy::{DecoyMethod, FdrMethod};
@@ -323,9 +334,6 @@ fn main() -> std::io::Result<()> {
                 lib.len(),
                 t.elapsed().as_secs_f64()
             );
-            let t = Instant::now();
-            let mut runs = LcmsRun::open(&input)?;
-            log::info!("{} read in {:.1} s", input.display(), t.elapsed().as_secs_f64());
             let mut fp = FeatureParams::new();
             fp.traces.ppm = ppm;
             fp.isotopes.ppm = ppm;
@@ -345,46 +353,96 @@ fn main() -> std::io::Result<()> {
                 decoy_seed,
                 ..Default::default()
             };
+            // one index per polarity, built when first needed
+            let mut indexes: Vec<(i8, LibraryIndex)> = Vec::new();
+            struct Searched {
+                label: String,
+                run: LcmsRun,
+                features: Vec<massrust_metab::features::Feature>,
+                hits: Vec<annotate::FeatureHits>,
+                first_id: usize,
+            }
+            let mut done: Vec<Searched> = Vec::new();
+            let mut next_id = 1;
+            for input in &inputs {
+                let label = input.file_name().map_or_else(|| input.display().to_string(), |s| s.to_string_lossy().into_owned());
+                let t = Instant::now();
+                let runs = LcmsRun::open(input)?;
+                log::info!("{} read in {:.1} s", input.display(), t.elapsed().as_secs_f64());
+                for mut run in runs {
+                    log::info!("{}", run.summary());
+                    let (f, s) = features_of(&mut run, &fp, &cal);
+                    // MS1 is not needed after feature finding
+                    run.ms1 = Default::default();
+                    let first_id = next_id;
+                    next_id += f.len();
+                    if run.polarity == 0 {
+                        log::warn!("unknown polarity: no library search");
+                        continue;
+                    }
+                    if !indexes.iter().any(|x| x.0 == run.polarity) {
+                        let t = Instant::now();
+                        let idx = LibraryIndex::new(&lib, run.polarity, &ap);
+                        log::info!(
+                            "{} library spectra of polarity {} indexed in {:.2} s",
+                            idx.index.len(),
+                            run.polarity,
+                            t.elapsed().as_secs_f64()
+                        );
+                        indexes.push((run.polarity, idx));
+                    }
+                    let idx = &indexes.iter().find(|x| x.0 == run.polarity).unwrap().1;
+                    let t = Instant::now();
+                    let hits = annotate::search_features(&f, &run, &lib, idx, &ap);
+                    let scans: usize = f.iter().map(|x| x.ms2.len()).sum();
+                    log::info!(
+                        "{} features, {} with MS2 ({} scans): {} with a library hit in {:.2} s",
+                        s.features,
+                        s.with_ms2,
+                        scans,
+                        hits.iter().filter(|h| !h.matches.is_empty()).count(),
+                        t.elapsed().as_secs_f64()
+                    );
+                    done.push(Searched { label: label.clone(), run, features: f, hits, first_id });
+                }
+            }
+            let counts = |hits: &[annotate::FeatureHits]| {
+                let n = |q: f64| hits.iter().filter(|h| h.matches.first().is_some_and(|m| m.q_value <= q)).count();
+                (n(0.01), n(0.05))
+            };
+            if decoys.is_some() {
+                if per_run || done.len() == 1 {
+                    for d in done.iter_mut() {
+                        annotate::assign_q_values(&mut d.hits, fdr);
+                        let (a, b) = counts(&d.hits);
+                        log::info!("{} (polarity {}): {a} features annotated at q <= 0.01, {b} at q <= 0.05", d.label, d.run.polarity);
+                    }
+                } else {
+                    let mut all: Vec<annotate::FeatureHits> = Vec::new();
+                    let mut sizes = Vec::new();
+                    for d in done.iter_mut() {
+                        sizes.push(d.hits.len());
+                        all.append(&mut d.hits);
+                    }
+                    annotate::assign_q_values(&mut all, fdr);
+                    let (a, b) = counts(&all);
+                    log::info!("pooled over {} runs: {a} features annotated at q <= 0.01, {b} at q <= 0.05", done.len());
+                    let mut rest = all.into_iter();
+                    for (d, n) in done.iter_mut().zip(sizes) {
+                        d.hits = rest.by_ref().take(n).collect();
+                        let (a, b) = counts(&d.hits);
+                        log::info!("{} (polarity {}): {a} at q <= 0.01, {b} at q <= 0.05", d.label, d.run.polarity);
+                    }
+                }
+            }
             let mut w = BufWriter::new(File::create(&out)?);
             annotate::write_header(&mut w)?;
-            let mut next_id = 1;
-            for run in runs.iter_mut() {
-                log::info!("{}", run.summary());
-                let (f, s) = features_of(run, &fp, &cal);
-                let run = &*run;
-                if run.polarity == 0 {
-                    log::warn!("unknown polarity: no library search");
-                    next_id += f.len();
-                    continue;
-                }
-                let t = Instant::now();
-                let idx = LibraryIndex::new(&lib, run.polarity, &ap);
-                log::info!(
-                    "{} library spectra of polarity {} indexed in {:.2} s",
-                    idx.index.len(),
-                    run.polarity,
-                    t.elapsed().as_secs_f64()
-                );
-                let t = Instant::now();
-                let m = annotate::annotate_with(&f, run, &lib, &idx, &ap);
-                let scans: usize = f.iter().map(|x| x.ms2.len()).sum();
-                let annotated = m.iter().filter(|x| x.rank == 1).count();
+            for d in &done {
+                let mut m: Vec<annotate::Match> = d.hits.iter().flat_map(|h| h.matches.iter().cloned()).collect();
                 if decoys.is_some() {
-                    let q01 = m.iter().filter(|x| x.rank == 1 && x.q_value <= 0.01).count();
-                    let q05 = m.iter().filter(|x| x.rank == 1 && x.q_value <= 0.05).count();
-                    log::info!("{q01} features annotated at q <= 0.01, {q05} at q <= 0.05");
+                    m.retain(|x| x.q_value <= max_q);
                 }
-                log::info!(
-                    "{} features, {} with MS2 ({} scans): {} annotated, {} hits in {:.2} s",
-                    s.features,
-                    s.with_ms2,
-                    scans,
-                    annotated,
-                    m.len(),
-                    t.elapsed().as_secs_f64()
-                );
-                annotate::write_rows(&mut w, &m, &f, run, &lib, next_id)?;
-                next_id += f.len();
+                annotate::write_rows(&mut w, &m, &d.features, &d.run, &lib, d.first_id, &d.label)?;
             }
         }
         Cmd::Align { inputs, out, features_dir, ppm, fwhm, rt_tol, no_gap_fill } => {
