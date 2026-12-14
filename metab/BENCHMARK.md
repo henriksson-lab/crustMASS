@@ -29,7 +29,7 @@ ElutionPeakDetection with FWHM 5 s, FeatureFindingMetabo with no isotope
 model. Full parameters are in the header of each OpenMS table. massmetab
 ran with its defaults.
 
-## Results (2026-12-14, massmetab at commit after 1cc6637)
+## Results (2026-12-14)
 
 A standard is found in a run when a feature lies within 5 ppm and 15 s of
 its published m/z and RT. Column meanings:
@@ -41,13 +41,15 @@ its published m/z and RT. Column meanings:
 - **candidates/hit:** features within tolerance of a found standard
   (redundancy).
 
-asari's per-run tables are slices of its aligned table.
+asari's per-run tables are slices of its aligned table. massmetab runs
+with recalibration from background ions (the default) and merges drift
+chains in alignment.
 
 Standards: 836; tolerance 5.0 ppm, 15.0 s of the published RT.
 
 | tool | features/run | recall/run | in all 10 | RT err med / p95 (s) | ppm err med | candidates/hit | CV med (n) | FC r | FC med abs err (log2) | FC within 2x (n) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ours | 38466 | 0.946 | 766 | 0.7 / 8.0 | 1.74 | 1.04 | 0.053 (1416) | 0.976 | 0.17 | 0.93 (73) |
+| ours | 38466 | 0.944 | 765 | 0.7 / 8.0 | 0.06 | 1.04 | 0.053 (1409) | 0.975 | 0.17 | 0.93 (75) |
 | openms | 35319 | 0.942 | 752 | 0.7 / 8.0 | 1.74 | 1.02 | 0.057 (1402) | 0.981 | 0.15 | 0.94 (72) |
 | asari | 50639 | 0.956 | 745 | 0.4 / 6.2 | 1.91 | 1.18 | 0.091 (1406) | 0.842 | 0.57 | 0.57 (69) |
 
@@ -55,22 +57,25 @@ Aligned tables (one consensus per standard: nearest in RT within the tolerances)
 
 | table | consensus rows | standards found | with area in all 10 | CV med (n) | FC r | FC med abs err (log2) | FC within 2x (n) |
 |---|---|---|---|---|---|---|---|
-| ours aligned + gap filled | 85036 | 798 | 789 | 0.057 (1439) | 0.973 | 0.24 | 0.85 (74) |
+| ours aligned + gap filled | 80719 | 797 | 790 | 0.054 (1437) | 0.979 | 0.17 | 0.93 (75) |
 | asari aligned | 72898 | 822 | 692 | 0.087 (1343) | 0.842 | 0.52 | 0.59 (66) |
+
 Reading:
 
 - **Per run:** massmetab matches OpenMS FeatureFinderMetabo on recall,
-  RT, m/z and quantification. It finds more standards in all 10 runs (766
-  vs 752).
+  RT and quantification, and finds more standards in all 10 runs (765 vs
+  752).
+- **Recalibration:** background ions alone (33-39 calibrants per run)
+  bring the median m/z error from +1.1..+2.0 ppm to +0.06 ppm. The
+  estimated offset rises with run order, from +1.0 ppm (SA1) to +2.1 ppm
+  (SB4). OpenMS and asari keep the instrument's +1.7..+1.9 ppm.
 - **asari:** finds slightly more standards per run, but its quantification
   is clearly weaker here: CV 0.09 against 0.05, and 57% of fold changes
   within 2x against 93%.
-- **Aligned and gap-filled:** 789 of 836 standards have an area in all 10
-  runs, against asari's 692. Gap filling makes the fold changes worse (85%
-  within 2x). For compounds near absence in one mixture (1/16), it
-  integrates noise and compresses the ratio. A detection-limit-aware fill
-  is still to do.
-- **Mass calibration:** the median m/z error is +1.7 ppm for every tool,
-  so this is the instrument's calibration, not a tool effect.
-- **Speed:** massmetab align on the 10 runs (7.3 GB .raw) took 2 min 38 s
-  wall time at 3.1 GB peak memory.
+- **Aligned and gap-filled:** 790 of 836 standards have an area in all 10
+  runs, against asari's 692, with fold changes as good as per run.
+  - Before the merge of complementary consensus features, 85% of fold
+    changes were within 2x. High-concentration standards drift by about
+    20 s over the runs, and the greedy clustering split them in two.
+- **Speed:** massmetab align on the 10 runs (7.3 GB .raw) takes about
+  2.5 min wall time at 3.1 GB peak memory.

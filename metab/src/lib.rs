@@ -7,7 +7,8 @@
 //! 2. [`peaks`]: chromatographic peaks within each trace;
 //! 3. [`features`]: isotope grouping and MS2 linking;
 //! 4. [`adducts`]: adduct grouping into compounds;
-//! 5. [`align`]: alignment across runs and gap filling.
+//! 5. [`recal`]: per-run m/z recalibration from calibrant ions;
+//! 6. [`align`]: alignment across runs and gap filling.
 //!
 //! Annotation: [`library`] (MassBank and MSP), [`entropy`] (spectral
 //! entropy similarity and Flash entropy search), [`annotate`].
@@ -19,6 +20,7 @@ pub mod entropy;
 pub mod features;
 pub mod library;
 pub mod peaks;
+pub mod recal;
 pub mod run;
 pub mod traces;
 
@@ -90,4 +92,37 @@ pub fn find_features(run: &LcmsRun, p: &FeatureParams) -> (Vec<Feature>, Stats) 
         groups,
     };
     (f, stats)
+}
+
+/// Which calibrants recalibrate a run.
+#[derive(Debug, Clone, Default)]
+pub enum Calibrants {
+    /// No recalibration.
+    None,
+    /// Common background ions of the run's polarity.
+    #[default]
+    Background,
+    /// A given list (for example internal standards).
+    List(Vec<recal::Calibrant>),
+}
+
+/// Feature finding followed by recalibration: the run's and the features'
+/// m/z values are corrected when the calibrants agree on an error.
+pub fn find_features_recal(
+    run: &mut LcmsRun,
+    p: &FeatureParams,
+    calibrants: &Calibrants,
+    rp: &recal::RecalParams,
+) -> (Vec<Feature>, Stats, Option<recal::Calibration>) {
+    let (mut f, s) = find_features(run, p);
+    let list = match calibrants {
+        Calibrants::None => return (f, s, None),
+        Calibrants::Background => recal::background(run.polarity),
+        Calibrants::List(v) => v.clone(),
+    };
+    let cal = recal::estimate(&f, run.polarity, &list, rp);
+    if let Some(c) = &cal {
+        c.apply(run, &mut f);
+    }
+    (f, s, cal)
 }

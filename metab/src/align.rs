@@ -10,7 +10,9 @@
 //! 2. Clustering: features of all runs, most intense first, each take the
 //!    nearest unassigned feature of every other run within `ppm` and
 //!    `rt_tol` (corrected RT; widened to half the FWHM for broad peaks); at
-//!    most one feature per run per consensus.
+//!    most one feature per run per consensus. Consensus features at one
+//!    m/z with overlapping RT ranges and no run in common are then merged
+//!    (apex drift of overloaded peaks).
 //! 3. Gap filling: a run without a feature in a consensus gets the area of
 //!    its MS1 signal at the consensus m/z over the consensus RT window,
 //!    mapped back to the run's own time scale.
@@ -337,8 +339,82 @@ pub fn cluster(runs: &[Vec<Feature>], warps: &[Warp], p: &AlignParams) -> Vec<Co
             cells,
         });
     }
+    let mut out = merge_complementary(out, p);
     out.sort_by(|a, b| a.rt.total_cmp(&b.rt).then(a.mz.total_cmp(&b.mz)));
     out
+}
+
+/// Merge consensus features that are one compound split by apex drift:
+/// m/z within `ppm`, overlapping RT ranges, apexes within `3 * rt_tol`, and
+/// no run in common. Closest pairs first; a merge is refused once the runs
+/// would overlap. (Overloaded peaks move their apex with the amount
+/// injected, so a chain of runs can exceed `rt_tol` end to end.)
+pub fn merge_complementary(cons: Vec<Consensus>, p: &AlignParams) -> Vec<Consensus> {
+    let n = cons.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| cons[a].mz.total_cmp(&cons[b].mz));
+    let runs_of = |c: &Consensus| -> Vec<bool> { c.cells.iter().map(|x| x.is_some()).collect() };
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    for (oi, &i) in order.iter().enumerate() {
+        let tol = cons[i].mz * p.ppm * 1e-6;
+        for &j in &order[oi + 1..] {
+            if cons[j].mz - cons[i].mz > tol {
+                break;
+            }
+            let (a, b) = (&cons[i], &cons[j]);
+            let d = (a.rt - b.rt).abs();
+            let overlap = a.rt_start < b.rt_end && b.rt_start < a.rt_end;
+            let disjoint = a.cells.iter().zip(&b.cells).all(|(x, y)| x.is_none() || y.is_none());
+            if overlap && disjoint && d <= 3.0 * p.rt_tol {
+                pairs.push((d, i, j));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return cons;
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut occupied: Vec<Vec<bool>> = cons.iter().map(runs_of).collect();
+    let mut size: Vec<f32> = cons.iter().map(|c| c.cells.iter().filter(|x| x.is_some()).count() as f32).collect();
+    let mut cons = cons;
+    for (_, i, j) in pairs {
+        let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+        if ri == rj || occupied[ri].iter().zip(&occupied[rj]).any(|(x, y)| *x && *y) {
+            continue;
+        }
+        // fold rj into ri
+        let (wi, wj) = (size[ri], size[rj]);
+        let other = cons[rj].clone();
+        let c = &mut cons[ri];
+        let w = wi + wj;
+        c.mz = (c.mz * wi as f64 + other.mz * wj as f64) / w as f64;
+        c.rt = (c.rt * wi + other.rt * wj) / w;
+        c.rt_start = c.rt_start.min(other.rt_start);
+        c.rt_end = c.rt_end.max(other.rt_end);
+        if c.charge == 0 {
+            c.charge = other.charge;
+        }
+        for (x, y) in c.cells.iter_mut().zip(other.cells) {
+            if x.is_none() {
+                *x = y;
+            }
+        }
+        let occ_j = occupied[rj].clone();
+        for (x, y) in occupied[ri].iter_mut().zip(occ_j) {
+            *x |= y;
+        }
+        size[ri] = w;
+        parent[rj] = ri;
+    }
+    cons.into_iter().enumerate().filter(|(k, _)| find(&mut parent, *k) == *k).map(|(_, c)| c).collect()
 }
 
 /// Area and height of the MS1 signal at `mz` (+- `ppm`) over `[t0, t1]`
@@ -461,6 +537,20 @@ mod tests {
             assert!((back - t).abs() < 0.5, "{t} -> {back}");
             assert!((w.invert(t) - (t * 1.01 + 8.0)).abs() < 0.5);
         }
+    }
+
+    #[test]
+    fn merges_drifting_chain() {
+        // apex drifts 4 s per run over 6 runs: 20 s end to end
+        let runs: Vec<Vec<Feature>> = (0..6).map(|r| vec![feat(300.0, 100.0 - 4.0 * r as f32, false)]).collect();
+        let w = vec![Warp::identity(); 6];
+        let p = AlignParams { rt_tol: 6.0, ..Default::default() };
+        let c = cluster(&runs, &w, &p);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].n_detected(), 6);
+        // two compounds 40 s apart stay apart
+        let runs = vec![vec![feat(300.0, 100.0, false)], vec![feat(300.0, 140.0, false)]];
+        assert_eq!(cluster(&runs, &w[..2], &p).len(), 2);
     }
 
     #[test]

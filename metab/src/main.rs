@@ -4,13 +4,44 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use massrust_metab::{find_features, run::LcmsRun, FeatureParams};
+use massrust_metab::{find_features_recal, recal, run::LcmsRun, Calibrants, FeatureParams};
 
 #[derive(Parser)]
 #[command(name = "massmetab", about = "Untargeted LC-MS/MS metabolomics")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    /// m/z recalibration per run: auto (common background ions), none, or
+    /// a TSV of calibrant ions (columns mz, optional polarity, rt_start,
+    /// rt_end, name).
+    #[arg(long, global = true, default_value = "auto")]
+    recal: String,
+}
+
+fn calibrants(spec: &str) -> std::io::Result<Calibrants> {
+    Ok(match spec {
+        "auto" => Calibrants::Background,
+        "none" => Calibrants::None,
+        path => Calibrants::List(recal::read_calibrants(std::path::Path::new(path))?),
+    })
+}
+
+/// Feature finding with recalibration, logging what the recalibration did.
+fn features_of(run: &mut LcmsRun, p: &FeatureParams, cal: &Calibrants) -> (Vec<massrust_metab::features::Feature>, massrust_metab::Stats) {
+    let (f, s, c) = find_features_recal(run, p, cal, &recal::RecalParams::default());
+    match (&c, cal) {
+        (_, Calibrants::None) => {}
+        (Some(c), _) => log::info!(
+            "recalibrated: {:+.2} ppm at m/z {:.0}, slope {:+.4} ppm/Th, from {} of {} calibrants found",
+            c.offset_ppm,
+            c.pivot,
+            c.slope_ppm_per_th,
+            c.used.len(),
+            c.found
+        ),
+        (None, _) => log::info!("not recalibrated: too few calibrants found, or they disagree"),
+    }
+    (f, s)
 }
 
 #[derive(Subcommand)]
@@ -103,7 +134,9 @@ enum Cmd {
 
 fn main() -> std::io::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    let cal = calibrants(&cli.recal)?;
+    match cli.cmd {
         Cmd::Features {
             input,
             out,
@@ -115,7 +148,7 @@ fn main() -> std::io::Result<()> {
             adduct_rt,
         } => {
             let t = Instant::now();
-            let runs = LcmsRun::open(&input)?;
+            let mut runs = LcmsRun::open(&input)?;
             log::info!("{} read in {:.1} s", input.display(), t.elapsed().as_secs_f64());
             let mut p = FeatureParams::new();
             p.traces.ppm = ppm;
@@ -130,10 +163,10 @@ fn main() -> std::io::Result<()> {
             let mut w = BufWriter::new(File::create(&out)?);
             massrust_metab::features::write_header(&mut w)?;
             let (mut next_id, mut next_group) = (1, 1);
-            for run in &runs {
+            for run in runs.iter_mut() {
                 log::info!("{}", run.summary());
                 let t = Instant::now();
-                let (f, s) = find_features(run, &p);
+                let (f, s) = features_of(run, &p, &cal);
                 log::info!(
                     "noise {:.3e}: {} traces, {} peaks, {} features ({} with isotopes, {} with MS2, {} in {} adduct groups) in {:.2} s",
                     s.noise,
@@ -181,7 +214,7 @@ fn main() -> std::io::Result<()> {
                 t.elapsed().as_secs_f64()
             );
             let t = Instant::now();
-            let runs = LcmsRun::open(&input)?;
+            let mut runs = LcmsRun::open(&input)?;
             log::info!("{} read in {:.1} s", input.display(), t.elapsed().as_secs_f64());
             let mut fp = FeatureParams::new();
             fp.traces.ppm = ppm;
@@ -201,9 +234,10 @@ fn main() -> std::io::Result<()> {
             let mut w = BufWriter::new(File::create(&out)?);
             annotate::write_header(&mut w)?;
             let mut next_id = 1;
-            for run in &runs {
+            for run in runs.iter_mut() {
                 log::info!("{}", run.summary());
-                let (f, s) = find_features(run, &fp);
+                let (f, s) = features_of(run, &fp, &cal);
+                let run = &*run;
                 if run.polarity == 0 {
                     log::warn!("unknown polarity: no library search");
                     next_id += f.len();
@@ -235,13 +269,23 @@ fn main() -> std::io::Result<()> {
             }
         }
         Cmd::Align { inputs, out, features_dir, ppm, fwhm, rt_tol, no_gap_fill } => {
-            align(&inputs, &out, features_dir.as_deref(), ppm, fwhm, rt_tol, !no_gap_fill)?;
+            align(&inputs, &out, features_dir.as_deref(), ppm, fwhm, rt_tol, !no_gap_fill, &cal)?;
         }
     }
     Ok(())
 }
 
-fn align(inputs: &[PathBuf], out: &std::path::Path, features_dir: Option<&std::path::Path>, ppm: f64, fwhm: f32, rt_tol: f32, fill: bool) -> std::io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn align(
+    inputs: &[PathBuf],
+    out: &std::path::Path,
+    features_dir: Option<&std::path::Path>,
+    ppm: f64,
+    fwhm: f32,
+    rt_tol: f32,
+    fill: bool,
+    cal: &Calibrants,
+) -> std::io::Result<()> {
     use massrust_metab::align::{self, AlignParams};
     use massrust_metab::features::{write_header, write_rows, Feature};
     let mut p = FeatureParams::new();
@@ -257,8 +301,8 @@ fn align(inputs: &[PathBuf], out: &std::path::Path, features_dir: Option<&std::p
     let t = Instant::now();
     let mut per: Vec<(usize, LcmsRun, Vec<Feature>)> = Vec::new();
     for (k, path) in inputs.iter().enumerate() {
-        for run in LcmsRun::open(path)? {
-            let (f, s) = find_features(&run, &p);
+        for mut run in LcmsRun::open(path)? {
+            let (f, s) = features_of(&mut run, &p, cal);
             log::info!("{} (polarity {}): {} features ({} with isotopes)", names[k], run.polarity, s.features, s.with_isotopes);
             if let Some(dir) = features_dir {
                 std::fs::create_dir_all(dir)?;

@@ -52,10 +52,24 @@ other restricted tools are used through their papers only.
    difference, made monotone, warps each run. Features of all runs, most
    intense first, take the nearest feature of every other run (one per run)
    within ppm and an RT tolerance widened to half the FWHM for broad peaks.
+   Consensus features at one m/z with overlapping RT ranges and no run in
+   common are then merged: overloaded peaks move their apex with the amount
+   injected (about 20 s over 10 runs on MTBLS733), and a greedy chain
+   breaks there.
    Missing cells are gap-filled by integrating the raw MS1 signal over the
    consensus window mapped back to the run's time. Output: a matrix of
    areas plus detected/filled flags.
-9. **Library search** (`library.rs`, `entropy.rs`, `annotate.rs`,
+9. **Recalibration** (`recal.rs`, `--recal auto|none|<tsv>`, default
+   auto): after feature finding, each run's m/z error is estimated from
+   calibrant ions: common ESI background ions by default (siloxanes,
+   phthalates, fatty acid amides, PEG; fatty acids and PEG formate in
+   negative mode), or a user list such as internal standards. Each
+   calibrant takes its most intense feature (S/N >= 10) within 20 ppm. The
+   median error is kept only when at least 3 calibrants agree within
+   3 ppm; with 10 or more over 300 Th it is a Theil-Sen line in m/z. The
+   correction is applied to the MS1 centroids, the MS2 scans and the
+   features.
+10. **Library search** (`library.rs`, `entropy.rs`, `annotate.rs`,
    `massmetab search`): MassBank records and MSP; spectral entropy
    similarity and Flash entropy search (identity, open, neutral loss,
    hybrid) ported from ms_entropy 1.6.2 (Apache-2.0) and checked against it
@@ -65,14 +79,11 @@ other restricted tools are used through their papers only.
 
 - In-source fragment grouping, and adduct-group scoring that does not rely
   on one fixed adduct list.
-- Mass recalibration per run: MTBLS66 runs sit at +6..+10 ppm against
-  library masses (consistent between runs to about 1 ppm). Estimate the
-  offset from confident library hits or known background ions.
+- Recalibration from confident library hits, and RT-dependent mass drift.
 - Compare alignment with asari's mass tracks, which avoid per-sample
   feature lists.
 - Search: use precursor charge; GNPS/MoNA CC0/CC-BY subsets.
-- Gap filling aware of the detection limit (noise-level fills compress
-  fold changes; see BENCHMARK.md).
+- Flag gap-filled cells whose signal is at noise level.
 - Benchmark MS2 annotation on a dataset with MS2 and named standards
   (MTBLS733 is MS1 only).
 - Then formula annotation and annotation FDR (ROADMAP B2, B4).
