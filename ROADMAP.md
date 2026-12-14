@@ -7,7 +7,7 @@ Status as of 2026-12-14. Gap numbers refer to `OPEN_SOURCE_GAPS.md`.
 | Workstream | Location | Gap | State |
 |---|---|---|---|
 | A. DIA engine | `dia/` | 1, 9 | Active. Astral and QE competitive with DIA-NN; timsTOF behind at low prevalence. |
-| B. Metabolomics LC-MS annotation | `metab/` | 2, 3 | Feature finding, alignment and gap filling, entropy library search with curated MassBank. On MTBLS733 standards, on par with OpenMS and ahead of asari on quantification (metab/BENCHMARK.md). Next: recalibration, formulas, FDR. |
+| B. Metabolomics LC-MS annotation | `metab/` | 2, 3 | Feature finding, recalibration, alignment (on par with OpenMS, ahead of asari on MTBLS733), entropy library search with curated MassBank, decoy q-values, formula ranking. Next: isomer-aware FDR, adduct-group formulas, open fingerprint model (B5). |
 | C. Readers: SCIEX and mzPeak | `mzdata/` (fork) | 4 | To start. |
 | D. Multivariate statistics (SIMCA-like) | `chemo/` | - | Done. All items below; checked against ropls, DESeq2, OmicsPLS, multiblock. |
 

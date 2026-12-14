@@ -48,3 +48,15 @@ computed with pyopenms 3.6.0 (OpenMS, BSD-3-Clause) by
 tools/isotope_fixture.py.
 
 No spectral library data is distributed with this crate; see LIBRARIES.md.
+
+Decoy spectra and annotation FDR (src/decoy.rs) are implemented from the
+paper Scheubert, K. et al., Significance estimation for large scale
+metabolomics annotations by spectral matching, Nature Communications 8,
+1494 (2017; CC BY 4.0): the naive and spectrum-based decoy methods and the
+separate target-decoy FDR. Its software, passatuto, is GPL-3.0; its code
+was not read or used. Target-decoy competition with the +1 correction
+follows Elias and Gygi (Nature Methods 4, 207-214, 2007) and He et al.
+(arXiv:1501.00537); Storey's pi0 follows Storey and Tibshirani (PNAS 100,
+9440-9445, 2003). The mirror decoy (neutral losses as fragment ions) is
+described for small molecules in the literature on decoy spectra; no code
+was copied. splitmix64 follows Steele, Lea and Flood (OOPSLA 2014).

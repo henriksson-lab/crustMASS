@@ -75,6 +75,13 @@ other restricted tools are used through their papers only.
    hybrid) ported from ms_entropy 1.6.2 (Apache-2.0) and checked against it
    to 1e-6. Library curation policy and rebuild: `LIBRARIES.md`.
 
+10b. **Annotation FDR** (`decoy.rs`, `massmetab search --decoys`, default
+    naive): decoy spectra built from the cleaned target spectrum (naive,
+    spectrum-based as Scheubert et al. 2017, or mirror: neutral losses as
+    fragments), same precursor and entropy; target-decoy competition with
+    the +1 correction gives q-values. Calibrated at the formula level on
+    MassBank-vs-MassBank and on EPA ENTACT mixtures, but not at the
+    structure level: isomers dominate the wrong hits (`FDR.md`).
 11. **Formulas** (`formula.rs`, `formula_score.rs`, `massmetab
     formulas`): candidate formulas for each feature's neutral mass (CHNOPS
     by default, optional F, Cl, Br, I, Si; Kind and Fiehn's seven golden
@@ -87,6 +94,8 @@ other restricted tools are used through their papers only.
 
 ## Next
 
+- FDR: model isomer confusion (structure-level FDR); pool q-values across
+  a study in the CLI; more ENTACT runs (`FDR.md`).
 - Formulas: use the whole adduct group rather than one grouped adduct
   (wrong adducts lose the true formula for ~10% of the standards);
   estimate the isotope bias per run; fragment-level plausibility in the

@@ -170,6 +170,21 @@ enum Cmd {
         /// Unweighted entropy similarity instead of entropy-weighted.
         #[arg(long)]
         unweighted: bool,
+        /// Decoy spectra for q-values: none, naive, spectrum (spectrum-based,
+        /// Scheubert et al. 2017) or mirror (neutral losses as fragments).
+        #[arg(long, default_value = "naive")]
+        decoys: String,
+        /// FDR estimate: concatenated (target-decoy competition, +1
+        /// correction), separate (separate searches, Storey pi0) or
+        /// separate-nopi0.
+        #[arg(long, default_value = "concatenated")]
+        fdr: String,
+        /// Report hits with q-value at most this (with --decoys).
+        #[arg(long, default_value_t = 1.0)]
+        max_q: f64,
+        /// Seed for the decoy spectra.
+        #[arg(long, default_value_t = 0x5EED_DEC0)]
+        decoy_seed: u64,
     },
 }
 
@@ -279,8 +294,19 @@ fn main() -> std::io::Result<()> {
             top,
             mode,
             unweighted,
+            decoys,
+            fdr,
+            max_q,
+            decoy_seed,
         } => {
             use massrust_metab::annotate::{self, AnnotateParams, LibraryIndex};
+            use massrust_metab::decoy::{DecoyMethod, FdrMethod};
+            let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
+            let decoys = match decoys.as_str() {
+                "none" => None,
+                d => Some(DecoyMethod::parse(d).ok_or_else(|| bad(format!("unknown decoy method {d}")))?),
+            };
+            let fdr = FdrMethod::parse(&fdr).ok_or_else(|| bad(format!("unknown FDR method {fdr}")))?;
             use massrust_metab::entropy::SearchMode;
             let mode = match mode.as_str() {
                 "identity" => SearchMode::Identity,
@@ -313,6 +339,10 @@ fn main() -> std::io::Result<()> {
                 top,
                 mode,
                 weighted: !unweighted,
+                decoys,
+                fdr,
+                max_q,
+                decoy_seed,
                 ..Default::default()
             };
             let mut w = BufWriter::new(File::create(&out)?);
@@ -339,6 +369,11 @@ fn main() -> std::io::Result<()> {
                 let m = annotate::annotate_with(&f, run, &lib, &idx, &ap);
                 let scans: usize = f.iter().map(|x| x.ms2.len()).sum();
                 let annotated = m.iter().filter(|x| x.rank == 1).count();
+                if decoys.is_some() {
+                    let q01 = m.iter().filter(|x| x.rank == 1 && x.q_value <= 0.01).count();
+                    let q05 = m.iter().filter(|x| x.rank == 1 && x.q_value <= 0.05).count();
+                    log::info!("{q01} features annotated at q <= 0.01, {q05} at q <= 0.05");
+                }
                 log::info!(
                     "{} features, {} with MS2 ({} scans): {} annotated, {} hits in {:.2} s",
                     s.features,
