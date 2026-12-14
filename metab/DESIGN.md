@@ -75,7 +75,22 @@ other restricted tools are used through their papers only.
    hybrid) ported from ms_entropy 1.6.2 (Apache-2.0) and checked against it
    to 1e-6. Library curation policy and rebuild: `LIBRARIES.md`.
 
+11. **Formulas** (`formula.rs`, `formula_score.rs`, `massmetab
+    formulas`): candidate formulas for each feature's neutral mass (CHNOPS
+    by default, optional F, Cl, Br, I, Si; Kind and Fiehn's seven golden
+    rules), scored on mass error, isotope pattern (extracted from the raw
+    scans, with an instrument isotope-ratio bias), MS2 fragments explained
+    by subformulas, and a linear formula prior fitted to CC0/CC-BY MassBank
+    formulas. No fragmentation trees. Evaluation in `FORMULA.md`: 61% top-1
+    and 85% top-10 on the MTBLS733 standards from MS1, and 68% top-1 on
+    MassBank spectra from MS2.
+
 ## Next
+
+- Formulas: use the whole adduct group rather than one grouped adduct
+  (wrong adducts lose the true formula for ~10% of the standards);
+  estimate the isotope bias per run; fragment-level plausibility in the
+  MS2 score.
 
 - In-source fragment grouping, and adduct-group scoring that does not rely
   on one fixed adduct list.

@@ -11,13 +11,16 @@
 //! 6. [`align`]: alignment across runs and gap filling.
 //!
 //! Annotation: [`library`] (MassBank and MSP), [`entropy`] (spectral
-//! entropy similarity and Flash entropy search), [`annotate`].
+//! entropy similarity and Flash entropy search), [`annotate`]; molecular
+//! formulas from mass, isotopes and MS2: [`formula`], [`formula_score`].
 
 pub mod adducts;
 pub mod align;
 pub mod annotate;
 pub mod entropy;
 pub mod features;
+pub mod formula;
+pub mod formula_score;
 pub mod library;
 pub mod peaks;
 pub mod recal;

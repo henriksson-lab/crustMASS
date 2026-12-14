@@ -30,4 +30,21 @@ Nature Methods 20, 1475-1478 (2023). The test fixture
 tests/data/entropy_fixture.txt holds synthetic spectra and the values
 ms_entropy 1.6.2 computes for them (written by tools/entropy_fixture.py).
 
+Formula annotation (src/formula.rs, src/formula_score.rs) implements
+published methods; no third-party code is copied or ported:
+  - Isotope masses from AME2020 and abundances from the IUPAC
+    representative isotopic compositions (as tabulated by NIST).
+  - Element limits, ratio ranges and multiple-element rules from Kind and
+    Fiehn, "Seven Golden Rules for heuristic filtering of molecular
+    formulas", BMC Bioinformatics 8:105 (2007), Tables 1-3.
+  - The complementary error function uses the Abramowitz and Stegun
+    approximation 7.1.26 (a US government publication).
+  - The formula prior weights (PRIOR_WEIGHTS) were fitted to the molecular
+    formulas of MassBank compounds whose records are CC0 or CC BY
+    (MassBank-data release 2026.11, github.com/MassBank/MassBank-data); see
+    FORMULA.md.
+The test fixture tests/data/isotope_fixture.txt holds isotope patterns
+computed with pyopenms 3.6.0 (OpenMS, BSD-3-Clause) by
+tools/isotope_fixture.py.
+
 No spectral library data is distributed with this crate; see LIBRARIES.md.

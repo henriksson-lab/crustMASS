@@ -97,6 +97,47 @@ enum Cmd {
         #[arg(long)]
         no_gap_fill: bool,
     },
+    /// Find features and rank candidate molecular formulas for each: mass,
+    /// isotope pattern, and MS2 fragments explained by subformulas.
+    Formulas {
+        /// Thermo .raw or centroided mzML.
+        input: PathBuf,
+        /// Output table (TSV), one row per feature and candidate.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Candidate window around the neutral mass, ppm.
+        #[arg(long, default_value_t = 5.0)]
+        ppm: f64,
+        /// Elements, each optionally with a maximum count: CHNOPS,
+        /// CHNOPSFClBrISi, CHNOP2S3F6Cl4.
+        #[arg(long, default_value = "CHNOPS")]
+        elements: String,
+        /// Candidates reported per feature.
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        /// Feature finding and MS2 linking tolerance, ppm.
+        #[arg(long, default_value_t = 10.0)]
+        feature_ppm: f64,
+        /// Fragment tolerance, ppm (at least 0.002 Da).
+        #[arg(long, default_value_t = 10.0)]
+        ms2_ppm: f64,
+        /// Without an adduct from adduct grouping, try all common adducts.
+        #[arg(long)]
+        all_adducts: bool,
+        /// Do not score isotope patterns.
+        #[arg(long)]
+        no_isotopes: bool,
+        /// Do not score MS2.
+        #[arg(long)]
+        no_ms2: bool,
+        /// Only features with MS2.
+        #[arg(long)]
+        ms2_only: bool,
+        /// Observed / theoretical isotope ratios of M+1, M+2, ... (the last
+        /// value repeats). Q Exactive HF centroids: 0.91,0.81,0.80.
+        #[arg(long, value_delimiter = ',', default_value = "1.0")]
+        iso_bias: Vec<f64>,
+    },
     /// Find features and search their MS2 scans against a spectral library
     /// (Flash entropy search).
     Search {
@@ -182,6 +223,49 @@ fn main() -> std::io::Result<()> {
                 massrust_metab::features::write_rows(&mut w, &f, run.polarity, next_id, next_group)?;
                 next_id += f.len();
                 next_group += s.groups;
+            }
+        }
+        Cmd::Formulas { input, out, ppm, elements, top, feature_ppm, ms2_ppm, all_adducts, no_isotopes, no_ms2, ms2_only, iso_bias } => {
+            use massrust_metab::formula::ElementSet;
+            use massrust_metab::formula_score::{self, FormulaParams};
+            let Some(elements) = ElementSet::parse(&elements) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad element set {elements:?}")));
+            };
+            let fp = FormulaParams { ppm, elements, top_k: top, all_adducts, isotopes: !no_isotopes, ms2: !no_ms2, ms2_ppm, iso_bias, ..Default::default() };
+            let mut p = FeatureParams::new();
+            p.traces.ppm = feature_ppm;
+            p.isotopes.ppm = feature_ppm;
+            p.ms2_ppm = feature_ppm;
+            p.adducts.ppm = feature_ppm;
+            let t = Instant::now();
+            let mut runs = LcmsRun::open(&input)?;
+            log::info!("{} read in {:.1} s", input.display(), t.elapsed().as_secs_f64());
+            let mut w = BufWriter::new(File::create(&out)?);
+            formula_score::write_header(&mut w)?;
+            let mut next_id = 1;
+            for run in runs.iter_mut() {
+                log::info!("{}", run.summary());
+                let (f, s) = features_of(run, &p, &cal);
+                let run = &*run;
+                let n = f.len();
+                let t = Instant::now();
+                // ids follow the feature table: annotate a filtered copy, map back
+                let keep: Vec<usize> = (0..n).filter(|&i| !ms2_only || !f[i].ms2.is_empty()).collect();
+                let sel: Vec<_> = keep.iter().map(|&i| f[i].clone()).collect();
+                let mut hits = formula_score::annotate_formulas(&sel, run, &fp);
+                for h in hits.iter_mut() {
+                    h.feature = keep[h.feature];
+                }
+                log::info!(
+                    "{} features ({} annotated, {}): {} candidates reported in {:.2} s",
+                    s.features,
+                    keep.len(),
+                    formula_score::describe(&fp),
+                    hits.len(),
+                    t.elapsed().as_secs_f64()
+                );
+                formula_score::write_rows(&mut w, &hits, &f, next_id)?;
+                next_id += n;
             }
         }
         Cmd::Search {
