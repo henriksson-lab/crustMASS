@@ -1,0 +1,9 @@
+# Reader validation manifest: one native file and its reference export per line.
+# Columns (tab separated): name, native path, reference mzML, extra reader_validate options.
+# Relative paths are taken from $READER_DATA (default /husky/temp); paths
+# starting with mzdata/ are inside this repository.
+# name	native	reference	options
+thermo_small	mzdata/test/data/small.RAW	mzdata/test/data/small.mzML	
+# SCIEX: ProteoWizard test files, references made with the pwiz Docker image
+# (msconvert, vendor library). Isolation width is not decoded yet.
+sciex_qstar_dda	sciex/pwiz/201208-378803.wiff	sciex/ref/profile/201208-378803-ABRR-AUG-1.mzML	--skip isolation
