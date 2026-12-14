@@ -1,11 +1,14 @@
 //! Numerical comparison with R ropls 1.44 (Bioconductor).
 //!
 //! Fixtures in `tests/data` are produced by `tests/ropls/gen_fixtures.R` from
-//! synthetic data. ropls rounds R2X, R2Y and Q2 in its model tables to three
+//! synthetic data, and by `tests/ropls/gen_sacurine.R` from the real sacurine
+//! urine LC-MS dataset (183 x 109; MetaboLights MTBLS404, CC0), which also
+//! carries Hotelling T2 and DModX computed in R from ropls' model. ropls rounds R2X, R2Y and Q2 in its model tables to three
 //! decimals, so those are compared to within 5e-4; scores, loadings and
 //! weights are compared to 1e-6 (relative to the column norm), up to a sign
 //! per component.
 
+use chemo::diagnostics::LatentModel;
 use chemo::preprocess::LogTransform;
 use chemo::{Folds, Mat, MissingScores, Opls, OplsOptions, Pca, PcaOptions, Pls, PlsOptions, Scaling};
 use serde_json::Value;
@@ -63,7 +66,11 @@ fn scaling(fx: &Value) -> Scaling {
 }
 
 fn x_of(fx: &Value) -> Mat {
-    let x = mat(&fx["x"]);
+    // Real-data fixtures refer to a shared data file.
+    let x = match &fx["x"] {
+        Value::String(file) => mat(&load(file)["x"]),
+        v => mat(v),
+    };
     if fx["params"]["log10L"].as_bool() == Some(true) {
         LogTransform::log10().apply(&x).unwrap()
     } else {
@@ -98,12 +105,34 @@ fn close_cols(what: &str, ours: &Mat, theirs: &Mat, tol: f64) {
     }
 }
 
+/// ropls reports RMSEE to three significant digits.
+fn close_signif(what: &str, ours: f64, theirs: f64) {
+    let half_unit = 0.5 * 10f64.powf(theirs.abs().log10().floor() - 2.0);
+    assert!((ours - theirs).abs() <= half_unit * 1.0001, "{what}: ours {ours} ropls {theirs}");
+}
+
+/// Class labels and, for an R factor, the class order.
+fn classes_of(fx: &Value) -> Option<Vec<String>> {
+    fx["levels"].as_array().map(|_| strings(&fx["levels"]))
+}
+
 fn check_scaler(fx: &Value, s: &chemo::ColumnScaler) {
     close_vec("xMean", &s.mean, &vec(&fx["xMean"]), 1e-10);
     close_vec("xSd", &s.scale, &vec(&fx["xSd"]), 1e-10);
 }
 
-fn run_pca(name: &str) {
+/// Hotelling T2, DModX and their 95% limits, where the fixture has them.
+fn check_diagnostics<M: LatentModel>(fx: &Value, m: &M) {
+    if fx["t2"].is_null() {
+        return;
+    }
+    close_vec("T2", &m.hotelling_t2(), &vec(&fx["t2"]), TOL);
+    close_vec("DModX", &m.dmodx(), &vec(&fx["dmodx"]), TOL);
+    close_vec("T2 limit", &[m.t2_limit(0.05)], &[num(&fx["t2Limit"])], 1e-9);
+    close_vec("DModX limit", &[m.dmodx_limit(0.05)], &[num(&fx["dmodxLimit"])], 1e-9);
+}
+
+fn run_pca(name: &str) -> Pca {
     let fx = load(name);
     let x = x_of(&fx);
     let a = fx["params"]["predI"].as_u64().map(|v| v as usize);
@@ -133,6 +162,8 @@ fn run_pca(name: &str) {
     close_abs("R2X", &r2x, &vec(&fx["modelDF"]["R2X"]), ROUND_TOL);
     // Projection of the training data reproduces the scores.
     close_cols("transform", &m.transform(&x).unwrap(), &m.scores, 1e-9);
+    check_diagnostics(&fx, &m);
+    m
 }
 
 #[test]
@@ -185,9 +216,10 @@ fn run_pls(name: &str) -> Pls {
         ..Default::default()
     };
     let (y, labels) = y_of(&fx);
-    let m = match &labels {
-        Some(l) => Pls::fit_da(&x, l, &opts).unwrap(),
-        None => Pls::fit(&x, &y, &opts).unwrap(),
+    let m = match (&labels, classes_of(&fx)) {
+        (Some(l), Some(c)) => Pls::fit_da_ordered(&x, l, &c, &opts).unwrap(),
+        (Some(l), None) => Pls::fit_da(&x, l, &opts).unwrap(),
+        (None, _) => Pls::fit(&x, &y, &opts).unwrap(),
     };
     let mdf = &fx["modelDF"];
     assert_eq!(m.n_components(), vec(&mdf["R2X"]).len(), "number of components");
@@ -218,10 +250,11 @@ fn run_pls(name: &str) -> Pls {
         // ropls pools RMSEE over the responses.
         let r = m.rmsee(&y).unwrap();
         let pooled = (r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64).sqrt();
-        close_abs("RMSEE", &[pooled], &[num(&fx["summary"]["RMSEE"])], ROUND_TOL);
+        close_signif("RMSEE", pooled, num(&fx["summary"]["RMSEE"]));
         close_cols("fitted", &m.fitted().unwrap(), &mat(&fx["yPredTrain"]), TOL);
     }
     close_cols("transform", &m.transform(&x).unwrap(), &m.scores, 1e-9);
+    check_diagnostics(&fx, &m);
     m
 }
 
@@ -246,7 +279,7 @@ fn plsda() {
     run_pls("plsda");
 }
 
-fn run_opls(name: &str) {
+fn run_opls(name: &str) -> Opls {
     let fx = load(name);
     let x = x_of(&fx);
     let ortho = fx["params"]["orthoI"].as_u64().map(|v| v as usize);
@@ -258,9 +291,10 @@ fn run_opls(name: &str) {
         ..Default::default()
     };
     let (y, labels) = y_of(&fx);
-    let m = match &labels {
-        Some(l) => Opls::fit_da(&x, l, &opts).unwrap(),
-        None => Opls::fit(&x, y.col(0), &opts).unwrap(),
+    let m = match (&labels, classes_of(&fx)) {
+        (Some(l), Some(c)) => Opls::fit_da_ordered(&x, l, &c, &opts).unwrap(),
+        (Some(l), None) => Opls::fit_da(&x, l, &opts).unwrap(),
+        (None, _) => Opls::fit(&x, y.col(0), &opts).unwrap(),
     };
     let mdf = &fx["modelDF"];
     let r2x = vec(&mdf["R2X"]);
@@ -283,10 +317,12 @@ fn run_opls(name: &str) {
     close_abs("R2Y(cum)", &[m.r2y], &[num(&s["R2Y(cum)"])], ROUND_TOL);
     close_abs("Q2(cum)", &[m.q2.unwrap()], &[num(&s["Q2(cum)"])], ROUND_TOL);
     if labels.is_none() {
-        close_abs("RMSEE", &[m.rmsee(y.col(0)).unwrap()], &[num(&s["RMSEE"])], ROUND_TOL);
+        close_signif("RMSEE", m.rmsee(y.col(0)).unwrap(), num(&s["RMSEE"]));
         close_vec("fitted", &m.fitted(), mat(&fx["yPredTrain"]).col(0), TOL);
         close_vec("predict", &m.predict(&x).unwrap(), &m.fitted(), 1e-9);
     }
+    check_diagnostics(&fx, &m);
+    m
 }
 
 #[test]
@@ -312,4 +348,49 @@ fn opls_pareto() {
 #[test]
 fn opls_missing() {
     run_opls("opls_na");
+}
+
+// Real data: sacurine.
+
+#[test]
+fn sacurine_pca() {
+    run_pca("sacurine_pca");
+}
+#[test]
+fn sacurine_pca_pareto() {
+    run_pca("sacurine_pca_pareto");
+}
+#[test]
+fn sacurine_plsda() {
+    run_pls("sacurine_plsda");
+}
+#[test]
+fn sacurine_oplsda() {
+    run_opls("sacurine_oplsda");
+}
+#[test]
+fn sacurine_pls_age() {
+    run_pls("sacurine_pls_age");
+}
+#[test]
+fn sacurine_opls_age() {
+    run_opls("sacurine_opls_age");
+}
+#[test]
+fn sacurine_pls_age_bmi() {
+    run_pls("sacurine_pls_age_bmi");
+}
+
+/// ropls builds no OPLS model for age on the first 20 metabolites: the first
+/// orthogonal component raises Q2 by only 0.005 (< 0.01).
+#[test]
+fn sacurine_opls_no_orthogonal_component() {
+    let d = load("sacurine_x");
+    let x = mat(&d["x"]);
+    let cols: Vec<usize> = (0..20).collect();
+    let x20 = x.select_cols(&cols);
+    let r = Opls::fit(&x20, &vec(&d["age"]), &OplsOptions::default());
+    assert_eq!(r.unwrap_err(), chemo::ChemoError::NoSignificantComponent);
+    // With all metabolites, one orthogonal component (as in sacurine_opls_age).
+    assert_eq!(Opls::fit(&x, &vec(&d["age"]), &OplsOptions::default()).unwrap().n_ortho(), 1);
 }

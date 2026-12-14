@@ -129,6 +129,15 @@ impl Mat {
         m
     }
 
+    /// The columns `idx`, in that order.
+    pub fn select_cols(&self, idx: &[usize]) -> Mat {
+        let mut m = Mat::zeros(self.nrows, idx.len());
+        for (k, &j) in idx.iter().enumerate() {
+            m.col_mut(k).copy_from_slice(self.col(j));
+        }
+        m
+    }
+
     pub fn has_missing(&self) -> bool {
         self.data.iter().any(|v| v.is_nan())
     }

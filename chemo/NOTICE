@@ -18,6 +18,11 @@ The algorithms follow published descriptions; no third-party code is copied:
   - Variance stabilisation of counts: Anders and Huber, Genome Biol. 2010;
     Love, Huber and Anders, Genome Biol. 2014.
 
+The test fixtures tests/data/sacurine*.json contain the sacurine dataset as
+shipped with ropls: urine LC-MS metabolite intensities with age, BMI and
+gender of 183 adults (Thevenot et al., J. Proteome Res. 2015;
+MetaboLights MTBLS404, released under CC0).
+
 Some code (sparse matrices, the variance-stabilising transform, the CUDA
 backend) takes ideas from henriksson-lab/sparse-opls (MIT licence, same
 author).

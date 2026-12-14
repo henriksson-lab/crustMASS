@@ -7,7 +7,7 @@ use crate::cv::Folds;
 use crate::diagnostics::{LatentModel, Residuals};
 use crate::kernel::{Data, Kernel};
 use crate::mat::{dot, normalize, Mat, MissingScores};
-use crate::pls::{self, dummy_y, Pls, PlsOptions};
+use crate::pls::{self, dummy_y, dummy_y_ordered};
 use crate::preprocess::{ColumnScaler, Scaling};
 use crate::{ChemoError, Result};
 
@@ -16,9 +16,12 @@ pub const OPLS_AUTO_MAX_ORTHO: usize = 9;
 
 #[derive(Clone, Debug)]
 pub struct OplsOptions {
-    /// Number of orthogonal components; `None` selects it automatically:
-    /// a PLS model is autofitted (see [`Pls::fit`]) and OPLS gets one
-    /// predictive and `A - 1` orthogonal components, as R ropls does.
+    /// Number of orthogonal components; `None` selects it automatically as
+    /// R ropls does: the predictive component must pass the PLS rule (see
+    /// [`crate::Pls::fit`]), then orthogonal components are added (at most
+    /// [`OPLS_AUTO_MAX_ORTHO`]) while each raises the cross-validated Q2 and
+    /// R2Y by at least 0.01. Without a significant orthogonal component the
+    /// fit fails with [`ChemoError::NoSignificantComponent`].
     pub n_ortho: Option<usize>,
     pub scaling: Scaling,
     pub y_scaling: Scaling,
@@ -157,36 +160,27 @@ impl Opls {
             return Err(ChemoError::Shape(format!("OPLS needs at least 3 rows and 1 column, got {n} x {p}")));
         }
         let ym = Mat::from_column(y);
-        let n_ortho = match opts.n_ortho {
-            Some(k) => k,
-            None => {
-                if opts.folds.is_none() {
-                    return Err(ChemoError::Param("automatic component selection needs cross-validation".into()));
-                }
-                let pls_opts = PlsOptions {
-                    n_components: None,
-                    scaling: opts.scaling,
-                    y_scaling: opts.y_scaling,
-                    folds: opts.folds.clone(),
-                    tol: opts.tol,
-                    max_iter: opts.max_iter,
-                    missing: opts.missing,
-                };
-                let a = Pls::fit(x, &ym, &pls_opts)?.n_components();
-                (a - 1).min(OPLS_AUTO_MAX_ORTHO)
-            }
-        };
         let max_rank = (n - 1).min(p);
-        if n_ortho + 1 > max_rank {
-            return Err(ChemoError::Param(format!("1 + n_ortho must be <= {max_rank}")));
-        }
-
         let x_scaler = ColumnScaler::fit_data(x, opts.scaling);
         let y_scaler = ColumnScaler::fit(&ym, opts.y_scaling);
         let k0 = x.kernel(&x_scaler, opts.missing)?;
         let ys: Vec<f64> = y_scaler.transform(&ym)?.col(0).to_vec();
         let ss_x = k0.sum_sq();
         let ss_y = dot(&ys, &ys);
+
+        let n_ortho = match opts.n_ortho {
+            Some(k) => k,
+            None => {
+                let folds = opts
+                    .folds
+                    .as_ref()
+                    .ok_or_else(|| ChemoError::Param("automatic component selection needs cross-validation".into()))?;
+                auto_ortho(&k0, &ys, folds, max_rank.saturating_sub(1).min(OPLS_AUTO_MAX_ORTHO))?
+            }
+        };
+        if n_ortho + 1 > max_rank {
+            return Err(ChemoError::Param(format!("1 + n_ortho must be <= {max_rank}")));
+        }
 
         let core = opls_core(&k0, &ys, n_ortho);
         let resid: f64 = ys.iter().zip(&core.t).map(|(yi, ti)| (yi - ti * core.c).powi(2)).sum();
@@ -238,6 +232,22 @@ impl Opls {
     /// Classes are sorted and y is 1 for the second class, 0 for the first.
     pub fn fit_da<D: Data, S: AsRef<str>>(x: &D, labels: &[S], opts: &OplsOptions) -> Result<Opls> {
         let (y, classes) = dummy_y(labels)?;
+        Self::fit_dummy(x, y, classes, opts)
+    }
+
+    /// OPLS-DA with the two classes in the given order: y is 1 for
+    /// `classes[1]` (as for the levels of an R factor).
+    pub fn fit_da_ordered<D: Data, S: AsRef<str>, C: AsRef<str>>(
+        x: &D,
+        labels: &[S],
+        classes: &[C],
+        opts: &OplsOptions,
+    ) -> Result<Opls> {
+        let (y, classes) = dummy_y_ordered(labels, classes)?;
+        Self::fit_dummy(x, y, classes, opts)
+    }
+
+    fn fit_dummy<D: Data>(x: &D, y: Mat, classes: Vec<String>, opts: &OplsOptions) -> Result<Opls> {
         if classes.len() != 2 {
             return Err(ChemoError::Param(format!("OPLS-DA needs exactly two classes, got {}", classes.len())));
         }
@@ -419,6 +429,43 @@ fn vip4(p: &[f64], po: &Mat, ssx_ortho: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// `0..=n_ortho` orthogonal components, and the held-out predictions of the
 /// full model. Each segment's model is refitted on the other rows of the
 /// already-scaled data.
+/// R2Y of the models with `0..=k` orthogonal components of `core`.
+fn r2y_by_ortho<K: Kernel>(k0: &K, ys: &[f64], core: &Core<K>) -> Vec<f64> {
+    let ss_y = dot(ys, ys);
+    let mut e = k0.clone();
+    core.stages
+        .iter()
+        .enumerate()
+        .map(|(k, (w, c))| {
+            if k > 0 {
+                let (_, to, po) = &core.ortho[k - 1];
+                e.deflate(to, po);
+            }
+            let t = e.mul(w);
+            1.0 - ys.iter().zip(&t).map(|(y, ti)| (y - ti * c).powi(2)).sum::<f64>() / ss_y
+        })
+        .collect()
+}
+
+/// ropls' automatic number of orthogonal components (at most `max_ortho`).
+fn auto_ortho<K: Kernel>(k0: &K, ys: &[f64], folds: &Folds, max_ortho: usize) -> Result<usize> {
+    let ss_y = dot(ys, ys);
+    let core = opls_core(k0, ys, max_ortho);
+    let r2y = r2y_by_ortho(k0, ys, &core);
+    let (press, _) = cv_press(k0, ys, max_ortho, folds)?;
+    let q2: Vec<f64> = press.iter().map(|pr| 1.0 - pr / ss_y).collect();
+    // The predictive component: the PLS rule for the first component.
+    let q2_limit = if ys.len() > 100 { 0.0 } else { 0.05 };
+    if r2y[0] < 0.01 || q2[0] < q2_limit {
+        return Err(ChemoError::NoSignificantComponent);
+    }
+    let k = (1..=max_ortho).take_while(|&k| q2[k] - q2[k - 1] >= 0.01 && r2y[k] - r2y[k - 1] >= 0.01).count();
+    if k == 0 {
+        return Err(ChemoError::NoSignificantComponent);
+    }
+    Ok(k)
+}
+
 pub(crate) fn cv_press<K: Kernel>(k0: &K, ys: &[f64], n_ortho: usize, folds: &Folds) -> Result<(Vec<f64>, Vec<f64>)> {
     let splits = folds.splits(k0.nrows())?;
     let parts: Vec<(Vec<f64>, Vec<usize>, Vec<f64>)> = splits

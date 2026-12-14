@@ -265,6 +265,19 @@ impl Pls {
         Ok(m)
     }
 
+    /// PLS-DA with the classes in the given order (see [`dummy_y_ordered`]).
+    pub fn fit_da_ordered<D: Data, S: AsRef<str>, C: AsRef<str>>(
+        x: &D,
+        labels: &[S],
+        classes: &[C],
+        opts: &PlsOptions,
+    ) -> Result<Pls> {
+        let (y, classes) = dummy_y_ordered(labels, classes)?;
+        let mut m = Self::fit(x, &y, opts)?;
+        m.classes = Some(classes);
+        Ok(m)
+    }
+
     fn assemble(
         x_scaler: ColumnScaler,
         y_scaler: ColumnScaler,
@@ -497,10 +510,34 @@ pub fn dummy_y<S: AsRef<str>>(labels: &[S]) -> Result<(Mat, Vec<String>)> {
     let mut classes: Vec<String> = labels.iter().map(|s| s.as_ref().to_string()).collect();
     classes.sort();
     classes.dedup();
+    dummy_y_ordered(labels, &classes)
+}
+
+/// Dummy Y with the classes in the given order (as the levels of an R
+/// factor): with two classes, y is 1 for `classes[1]`. Every label must be
+/// one of `classes`, and every class must occur.
+pub fn dummy_y_ordered<S: AsRef<str>, C: AsRef<str>>(labels: &[S], classes: &[C]) -> Result<(Mat, Vec<String>)> {
+    let classes: Vec<String> = classes.iter().map(|c| c.as_ref().to_string()).collect();
     if classes.len() < 2 {
         return Err(ChemoError::Param("discriminant analysis needs at least two classes".into()));
     }
-    let idx: Vec<usize> = labels.iter().map(|s| classes.binary_search(&s.as_ref().to_string()).unwrap()).collect();
+    for (k, c) in classes.iter().enumerate() {
+        if classes[..k].contains(c) {
+            return Err(ChemoError::Param(format!("class {c} given twice")));
+        }
+    }
+    let idx: Vec<usize> = labels
+        .iter()
+        .map(|s| {
+            classes
+                .iter()
+                .position(|c| c == s.as_ref())
+                .ok_or_else(|| ChemoError::Param(format!("label {} is not among the classes", s.as_ref())))
+        })
+        .collect::<Result<_>>()?;
+    if let Some(c) = (0..classes.len()).find(|k| !idx.contains(k)) {
+        return Err(ChemoError::Param(format!("class {} has no observations", classes[c])));
+    }
     let y = if classes.len() == 2 {
         Mat::from_column(&idx.iter().map(|&k| k as f64).collect::<Vec<_>>())
     } else {

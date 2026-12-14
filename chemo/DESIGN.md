@@ -56,9 +56,18 @@ autofit, missing, PLS-DA; OPLS, OPLS-DA, autofit, Pareto, missing). Scores,
 loadings, weights, W*, C, U, VIP and fitted values agree to 1e-6 relative;
 R2X, R2Y, Q2 and RMSEE agree within ropls' rounding to three decimals.
 
+The same comparison runs on real data: the sacurine urine LC-MS dataset
+shipped with ropls (183 samples x 109 metabolites; Thevenot et al. 2015,
+MetaboLights MTBLS404, CC0), with PCA (UV, Pareto), PLS-DA and OPLS-DA on
+gender, PLS and OPLS on age, and PLS on age and BMI, all with ropls'
+automatic component selection. These fixtures also carry Hotelling T2, DModX
+and their 95% limits, computed in R from ropls' scores and residuals with
+SIMCA's formulas (ropls does not report them); ours agree to 1e-6.
+
 To regenerate the fixtures (needs R with ropls and jsonlite):
 
     cd chemo && Rscript tests/ropls/gen_fixtures.R tests/data
+    cd chemo && Rscript tests/ropls/gen_sacurine.R tests/data
 
 Conventions established against ropls:
 
@@ -71,9 +80,17 @@ Conventions established against ropls:
 - OPLS Q2 refits the whole OPLS model in each segment (on the globally scaled
   data) and is `1 - PRESS / SS(y)`.
 - PLS autofit: at most 10 components, stop when a component has R2Y < 0.01 or
-  Q2 < 0.05 (Q2 < 0 above 100 observations). OPLS autofit takes `A - 1`
-  orthogonal components, where `A` is the PLS autofit (at most 9).
-- Two-class DA: classes are sorted and y = 1 for the second class.
+  Q2 < 0.05 (Q2 < 0 above 100 observations).
+- OPLS autofit: the predictive component must pass the PLS rule; orthogonal
+  components are added (at most 9) while each raises the cross-validated Q2
+  (of the refitted OPLS model) and R2Y by at least 0.01. If the first does
+  not, ropls builds no model and we return `NoSignificantComponent`. This
+  often equals `A - 1` for the PLS autofit `A`, but not always (found on
+  sacurine, where `A = 1` and one orthogonal component is kept).
+- Two-class DA: y = 1 for the second class. ropls takes the order of the
+  factor levels (sorted for character labels); `fit_da` sorts, and
+  `fit_da_ordered` takes an explicit order.
+- RMSEE is reported by ropls to three significant digits.
 - RMSEE = `sqrt(SS / (n - 1 - A))`; ropls pools it over responses.
 - OPLS VIP4: with one predictive component it is `sqrt(K) |p| / |p|`; the
   orthogonal VIP weights each component by its SSX, since orthogonal
