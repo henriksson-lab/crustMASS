@@ -30,6 +30,7 @@ pub const NAMES: &[&str] = &[
     "charge",
     "length",
     "rank",
+    "rt",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +299,9 @@ pub fn compute(
             charge as f32,
             length as f32,
             rank as f32,
+            // where in the gradient: chance matches are denser in crowded
+            // regions (e.g. early elution of short peptides)
+            rt,
         ],
         rt,
         quantity,

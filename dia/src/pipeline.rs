@@ -49,6 +49,10 @@ pub struct SearchParams {
     pub mlp_ensemble: usize,
     /// First initialisation seed of the ensemble.
     pub mlp_seed: u64,
+    /// MLP rounds trained on the targets at `self_train_fdr` under the
+    /// best score so far.
+    pub mlp_self_rounds: usize,
+    pub self_train_fdr: f32,
     pub initial_score: InitialScore,
 }
 
@@ -74,6 +78,8 @@ impl Default for SearchParams {
             mlp_hidden: vec![64, 32],
             mlp_ensemble: 5,
             mlp_seed: 1,
+            mlp_self_rounds: 2,
+            self_train_fdr: 0.05,
             initial_score: InitialScore::Combined,
         }
     }
@@ -381,6 +387,27 @@ fn score(cands: &[Scored], lib: &Library, p: &SearchParams) -> Vec<PrecursorResu
                 scores = ms;
                 best = mbest;
             }
+        }
+        // self-training: targets at a looser FDR under the best score so
+        // far as positives (at low prevalence neither the linear score's
+        // confident set nor all targets is a good positive set)
+        for it in 0..p.mlp_self_rounds {
+            let d: Vec<bool> = best.iter().map(|&k| lib.precursors[cands[k].precursor as usize].is_decoy()).collect();
+            let q = fdr::qvalues(&best.iter().map(|&k| scores[k]).collect::<Vec<_>>(), &d);
+            let tset: Vec<usize> = best.iter().zip(&q).zip(&d).filter(|((_, q), d)| !**d && **q <= p.self_train_fdr).map(|((k, _), _)| *k).collect();
+            if tset.len() < 50 {
+                break;
+            }
+            let ms = mlp_scores(&x, cands, lib, &tset, &neg, &p.mlp_hidden, p.mlp_ensemble, p.mlp_seed);
+            let mbest = best_per_precursor(cands, &ms);
+            let after = count(&ms, &mbest);
+            info!("MLP self-training {it} on {} targets at {} FDR: {after} targets at {} FDR (current best: {})", tset.len(), p.self_train_fdr, p.train_fdr, before.max(0));
+            if after <= before {
+                break;
+            }
+            before = after;
+            scores = ms;
+            best = mbest;
         }
     }
     // target-decoy competition: of a target and its decoy, the better one

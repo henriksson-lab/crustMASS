@@ -99,6 +99,10 @@ enum Command {
         /// First initialisation seed of the MLP ensemble.
         #[arg(long, default_value_t = 1)]
         mlp_seed: u64,
+        /// MLP self-training rounds on the targets at 5% FDR under the best
+        /// score so far (0: off).
+        #[arg(long, default_value_t = 2)]
+        mlp_self_rounds: usize,
         /// Score the semi-supervised rounds start from.
         #[arg(long, value_enum, default_value_t = pipeline::InitialScore::Combined)]
         initial_score: pipeline::InitialScore,
@@ -197,13 +201,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let per_run: Vec<usize> = (0..runs.len()).map(|j| precs.iter().filter(|p| p.quantity[j].is_some()).count()).collect();
             println!("{} precursors (per run {:?}), {} protein groups at 1% FDR", precs.len(), per_run, prots.iter().filter(|g| g.q <= 0.01).count());
         }
-        Command::Search { raw, lib, out, rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, initial_score, no_mlp } => {
+        Command::Search { raw, lib, out, rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, mlp_self_rounds, initial_score, no_mlp } => {
             let t = std::time::Instant::now();
             let cached = speclib::Cached::load(&lib)?;
             log::info!("library: {} precursors, loaded in {:.1} s", cached.library.precursors.len(), t.elapsed().as_secs_f64());
             let run = run::DiaRun::open(&raw)?;
             log::info!("run: {}", run.summary());
-            let (cal, res) = pipeline::search(&run, &cached.library, &cached.speclib, &pipeline::SearchParams { rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, initial_score, mlp: !no_mlp, ..Default::default() });
+            let (cal, res) = pipeline::search(&run, &cached.library, &cached.speclib, &pipeline::SearchParams { rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, mlp_self_rounds, initial_score, mlp: !no_mlp, ..Default::default() });
             let lib = &cached.library;
             let mut w = std::io::BufWriter::new(File::create(&out)?);
             use std::io::Write;
