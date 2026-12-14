@@ -2,9 +2,8 @@
 
 Multivariate statistics in the style of SIMCA, for any numeric matrix (MS,
 transcriptomics, imaging features, clinical tables). The crate has no MS
-dependencies; the library itself needs only rayon (plus clap for the CLI and
-cudarc for the optional GPU backend), so it can be split out later. See
-ROADMAP.md, workstream D.
+dependencies; it needs only rayon (plus cudarc for the optional GPU backend),
+so it can be split out later. See ROADMAP.md, workstream D.
 
 ## Modules
 
@@ -48,15 +47,6 @@ kernel.
 `tests/features.rs` checks that dense and sparse fits agree to 1e-8 for every
 model, CV result and diagnostic; `tests/gpu.rs` does the same for the GPU
 (`cargo test -p massrust-chemo --features cuda`; it skips without a device).
-
-## Command line
-
-`chemo pca|pls|opls|o2pls|vst` (feature `cli`, on by default) reads a TSV/CSV
-table (samples in rows) or a Matrix Market file and writes scores, loadings,
-weights, coefficients, VIP, S-plot columns, predictions, T2/DModX with
-outlier flags, confusion matrices and permutation results as TSV files.
-Responses come from a separate table matched by sample name; `--da` treats a
-column as classes.
 
 ## Validation against ropls
 

@@ -10,7 +10,7 @@ depend on each other; they may be split into separate repositories later.
 | --- | --- |
 | `dia/` | `massrust-dia` (binary `massdia`): a library-free DIA proteomics engine. See `dia/DESIGN.md`. |
 | `metab/` | `massrust-metab` (binary `massmetab`): untargeted LC-MS/MS metabolomics, starting with feature finding. See `metab/DESIGN.md`. |
-| `chemo/` | `massrust-chemo`: SIMCA-like multivariate statistics for any numeric matrix: preprocessing and DESeq2-style VST, PCA, PLS(-DA), OPLS(-DA), O2PLS, multiblock, hierarchical and batch evolution models, with cross-validation, permutation tests, CV-ANOVA, T2/DModX diagnostics; dense, sparse and CUDA backends; `chemo` CLI. Checked against R ropls, DESeq2, OmicsPLS and multiblock. No MS dependencies. See `chemo/DESIGN.md`. |
+| `chemo/` | `massrust-chemo`: SIMCA-like multivariate statistics for any numeric matrix: preprocessing and DESeq2-style VST, PCA, PLS(-DA), OPLS(-DA), O2PLS, multiblock, hierarchical and batch evolution models, with cross-validation, permutation tests, CV-ANOVA, T2/DModX diagnostics; dense, sparse and CUDA backends. Checked against R ropls, DESeq2, OmicsPLS and multiblock. No MS dependencies. See `chemo/DESIGN.md`. |
 | `mzdata/` | Git submodule: our fork of [mzdata](https://github.com/mobiusklein/mzdata) ([mahogny/mzdata-fork](https://github.com/mahogny/mzdata-fork)), with native readers for vendor formats (Thermo RAW, Bruker TDF/TSF/BAF, Agilent, Waters, Shimadzu). Kept as its own repository so it can follow upstream. |
 | `MS_SOFTWARE_LANDSCAPE.md` | Survey of existing MS software, features and formats. |
 | `OPEN_SOURCE_GAPS.md` | Ranked gaps in open-source MS tooling; the priority list for this repository. |
