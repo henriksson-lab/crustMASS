@@ -293,6 +293,27 @@ Reading:
   q <= 0.01. The library's coverage of the mixes (52%) limits recall as
   much as the search does.
 
+### Combined open library
+
+The same benchmark against the combined MassBank + GNPS + MoNA library
+(`LIBRARIES.md`; 1,899,808 spectra after dropping `MSBNK-LCSB-`; no GNPS
+or MoNA record matches the ENTACT predicate). It takes 5 min 45 s with
+three decoy methods and peaks at 28 GB. Library coverage of the mix
+compounds rises from 2,024 to 2,290 (of 3,868). Naive decoys,
+concatenated, pooled, at mix masses:
+
+| library | q <= | accepted | correct | FDP upper | FDP lower | FDP formula | found |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MassBank | 0.01 | 1160 | 1057 | 0.089 | 0.048 | 0.000 | 867 |
+| combined | 0.01 | 1350 | 1215 | 0.100 | 0.060 | 0.006 | 981 |
+| MassBank | 0.05 | 1401 | 1233 | 0.120 | 0.067 | 0.004 | 977 |
+| combined | 0.05 | 1545 | 1340 | 0.133 | 0.088 | 0.016 | 1054 |
+
+The larger library finds 13% more mix compounds at q <= 0.01. Formula-level
+FDP stays within the estimate (0.6% at q <= 0.01, 1.6% at q <= 0.05).
+Structure-level FDP rises by about one point, because more isomers are
+available to match.
+
 ## Open problems
 
 - Structure-level FDR. Decoys do not model isomer confusion. Options:
