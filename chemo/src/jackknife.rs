@@ -15,6 +15,7 @@ use crate::{ChemoError, Result};
 /// Parameters of the models refitted without each cross-validation segment
 /// (scaled data; loadings sign-aligned with the full model).
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SegmentModels {
     /// Regression coefficients for scaled data (`p x m`), one per segment.
     pub coefficients: Vec<Mat>,
@@ -26,6 +27,7 @@ pub struct SegmentModels {
 
 /// Centre of the jack-knife variance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Centre {
     /// The full-model estimate (Martens and Martens 2000).
     #[default]
@@ -36,6 +38,7 @@ pub enum Centre {
 
 /// Jack-knife standard errors of a parameter matrix.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Jackknife {
     /// The full-model estimate.
     pub estimate: Mat,

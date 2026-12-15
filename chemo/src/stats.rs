@@ -245,6 +245,7 @@ pub fn normal_quantile(p: f64) -> f64 {
 /// xoshiro256** generator seeded through SplitMix64. Deterministic for a
 /// given seed on every platform.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rng {
     s: [u64; 4],
 }

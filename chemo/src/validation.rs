@@ -11,6 +11,7 @@ use crate::{ChemoError, Result};
 
 /// Result of a response permutation test.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PermutationTest {
     /// R2Y and Q2 (cumulative) of the model on the original response.
     pub r2y: f64,
@@ -151,6 +152,7 @@ pub fn permutation_test_opls<D: Data>(
 /// cross-validated predictive residuals against the variation around the
 /// mean.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CvAnova {
     pub ss_total: f64,
     pub df_total: f64,

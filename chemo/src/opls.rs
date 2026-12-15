@@ -25,6 +25,7 @@ use crate::{ChemoError, Result};
 pub const OPLS_AUTO_MAX_ORTHO: usize = 9;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OplsOptions {
     /// Number of orthogonal components; `None` selects it automatically as
     /// R ropls does: the predictive components must pass the PLS rule (see
@@ -67,6 +68,7 @@ impl Default for OplsOptions {
 /// is the number of predictive components, `K` of orthogonal ones and `m`
 /// of responses.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Opls {
     pub x_scaler: ColumnScaler,
     pub y_scaler: ColumnScaler,

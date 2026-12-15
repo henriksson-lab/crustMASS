@@ -11,6 +11,10 @@
 //! - Backends: dense [`Mat`] (missing values allowed), sparse [`CsrMat`], and
 //!   with the `cuda` feature `gpu::GpuMat`; models are generic over [`Data`].
 //!
+//! With the `serde` feature, fitted models, options and matrices implement
+//! `Serialize` and `Deserialize`, so models can be saved and loaded in any
+//! serde format.
+//!
 //! Rows are observations, columns are variables, and missing values are
 //! `NaN`. Models take unscaled data and own their column scaler.
 //!
@@ -57,6 +61,7 @@ pub use sparse::CsrMat;
 pub use vst::{SizeFactors, Vst};
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ChemoError {
     /// Dimensions do not agree.
     Shape(String),

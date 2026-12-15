@@ -49,6 +49,17 @@ kernel.
 model, CV result and diagnostic; `tests/gpu.rs` does the same for the GPU
 (`cargo test -p massrust-chemo --features cuda`; it skips without a device).
 
+## Saving models
+
+With the `serde` feature every fitted model, its options and the result types
+(jack-knife, permutation test, CV-ANOVA, batch trajectories) derive
+`Serialize` and `Deserialize`; the crate chooses no format. `Mat` serializes
+as `{nrows, ncols, data}` in column-major order with `NaN` as `null`, so
+missing values survive JSON. Data backends (`CsrMat`, `GpuMat`) and kernels
+are not serializable: a model never holds its training data, only results.
+`tests/serde.rs` checks that every model type round-trips through JSON
+unchanged and predicts identically afterwards.
+
 ## Validation against ropls
 
 `tests/ropls.rs` compares every model with R ropls 1.44 on synthetic data

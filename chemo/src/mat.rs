@@ -8,6 +8,9 @@ use rayon::prelude::*;
 
 use crate::{ChemoError, Result};
 
+/// With the `serde` feature a matrix serializes as
+/// `{nrows, ncols, data}` (column-major), with missing values (`NaN`) as
+/// `null` so that they survive formats such as JSON.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mat {
     nrows: usize,
@@ -216,6 +219,7 @@ pub(crate) fn xt_u_scaled(x: &Mat, u: &[f64]) -> Vec<f64> {
 
 /// How scores `t = Xw` are computed for rows with missing values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MissingScores {
     /// Project on the observed part of the direction and rescale:
     /// `t_i = sum_j x_ij w_j * (w'w) / sum_{j observed} w_j^2`
@@ -370,5 +374,41 @@ mod tests {
         let x = solve(&a, &b).unwrap();
         assert!((x.get(0, 0) - 0.8).abs() < 1e-12);
         assert!((x.get(1, 0) - 1.4).abs() < 1e-12);
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_impl {
+    use super::Mat;
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct MatRef<'a> {
+        nrows: usize,
+        ncols: usize,
+        data: Vec<Option<&'a f64>>,
+    }
+
+    #[derive(Deserialize)]
+    struct MatOwned {
+        nrows: usize,
+        ncols: usize,
+        data: Vec<Option<f64>>,
+    }
+
+    impl Serialize for Mat {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let data = self.data.iter().map(|v| (!v.is_nan()).then_some(v)).collect();
+            MatRef { nrows: self.nrows, ncols: self.ncols, data }.serialize(s)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Mat {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Mat, D::Error> {
+            let m = MatOwned::deserialize(d)?;
+            let data = m.data.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+            Mat::from_col_major(m.nrows, m.ncols, data).map_err(D::Error::custom)
+        }
     }
 }

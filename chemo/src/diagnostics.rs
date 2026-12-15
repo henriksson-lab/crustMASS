@@ -20,6 +20,7 @@ use crate::Result;
 
 /// Residual statistics of a fitted model on its training data.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Residuals {
     /// Residual sum of squares per observation (scaled units).
     pub row_ss: Vec<f64>,
@@ -44,6 +45,7 @@ impl Residuals {
 
 /// Scores and residuals of observations projected on a model.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Projection {
     /// All scores (predictive first, then orthogonal for OPLS), `n x A`.
     pub scores: Mat,

@@ -14,6 +14,7 @@ use crate::{ChemoError, Result};
 pub const PLS_AUTO_MAX: usize = 10;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlsOptions {
     /// Number of components; `None` selects them by cross-validation (see
     /// [`Pls::fit`]).
@@ -47,6 +48,7 @@ impl Default for PlsOptions {
 
 /// A fitted PLS (or PLS-DA) model. All matrices refer to the scaled data.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Pls {
     pub x_scaler: ColumnScaler,
     pub y_scaler: ColumnScaler,

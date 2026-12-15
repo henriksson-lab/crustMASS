@@ -11,6 +11,7 @@ use crate::preprocess::{ColumnScaler, Scaling};
 use crate::{ChemoError, Result};
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PcaOptions {
     /// Number of components; `None` selects them automatically (see
     /// [`Pca::fit`]).
@@ -47,6 +48,7 @@ impl Default for PcaOptions {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Pca {
     pub scaler: ColumnScaler,
     /// Scores `T` (`n x A`).

@@ -32,6 +32,7 @@ use crate::{ChemoError, Result};
 
 /// O2PLS algorithm (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum O2plsAlgorithm {
     #[default]
     Simultaneous,
@@ -39,6 +40,7 @@ pub enum O2plsAlgorithm {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct O2plsOptions {
     pub algorithm: O2plsAlgorithm,
     /// Number of joint components.
@@ -68,6 +70,7 @@ impl Default for O2plsOptions {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct O2pls {
     pub algorithm: O2plsAlgorithm,
     pub x_scaler: ColumnScaler,

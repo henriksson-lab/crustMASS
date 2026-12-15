@@ -25,6 +25,7 @@ use crate::{ChemoError, Result};
 
 /// Weighting of whole blocks after column scaling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BlockWeight {
     /// No block weighting.
     None,
@@ -76,6 +77,7 @@ fn concat(blocks: &[Mat], scaling: Scaling, weight: BlockWeight) -> Result<(Mat,
 
 /// Block-level results derived from a concatenated model.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BlockResults {
     /// Super weights `w_T` (`B x A`); each column has unit norm.
     pub super_weights: Mat,
@@ -146,6 +148,7 @@ fn block_results(
 
 /// Multiblock PCA (consensus PCA, CPCA-W).
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MbPca {
     /// The PCA of the concatenated, block-scaled data (super scores and
     /// loadings, diagnostics).
@@ -171,6 +174,7 @@ impl MbPca {
 
 /// Multiblock PLS (MB-PLS with super-score deflation).
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MbPls {
     /// The PLS of the concatenated, block-scaled data.
     pub model: Pls,
@@ -224,6 +228,7 @@ fn concat_raw(blocks: &[Mat], ranges: &[(usize, usize)]) -> Result<Mat> {
 
 /// Base model of a hierarchical model.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BaseOptions {
     Pca(PcaOptions),
     /// PLS of the block against the hierarchical model's response.
@@ -231,6 +236,7 @@ pub enum BaseOptions {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BaseModel {
     Pca(Pca),
     Pls(Pls),
@@ -253,6 +259,7 @@ impl BaseModel {
 
 /// Top model of a hierarchical model.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TopModel {
     Pca(Pca),
     Pls(Pls),
@@ -261,6 +268,7 @@ pub enum TopModel {
 /// Hierarchical model: per-block base models, and a top model on their
 /// scores.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Hierarchical {
     pub base: Vec<BaseModel>,
     pub top: TopModel,

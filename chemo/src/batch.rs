@@ -21,6 +21,7 @@ use crate::{ChemoError, Result};
 
 /// How batches are put on a common maturity axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Alignment {
     /// Percent of each batch's own maturity range (0..1).
     #[default]
@@ -30,6 +31,7 @@ pub enum Alignment {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BatchOptions {
     pub pls: PlsOptions,
     pub alignment: Alignment,
@@ -47,6 +49,7 @@ impl Default for BatchOptions {
 
 /// Trajectories of one batch on the grid.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Trajectory {
     /// Scores, `grid x A`.
     pub scores: Mat,
@@ -58,6 +61,7 @@ pub struct Trajectory {
 
 /// Mean and standard deviation at each grid point.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Band {
     pub mean: Vec<f64>,
     pub sd: Vec<f64>,
@@ -84,6 +88,7 @@ impl Band {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BatchEvolution {
     /// Observation-level PLS of the variables on maturity.
     pub model: Pls,
@@ -103,6 +108,7 @@ pub struct BatchEvolution {
 
 /// Monitoring result for one batch.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BatchMonitor {
     pub trajectory: Trajectory,
     /// Grid points where a score (any component) is outside its band.

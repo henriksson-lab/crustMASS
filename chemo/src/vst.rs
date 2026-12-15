@@ -26,6 +26,7 @@ use crate::{ChemoError, Result};
 
 /// Size factor estimation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SizeFactors {
     /// Median of ratios to the per-gene geometric mean, over genes with no
     /// zero count (DESeq2's default).
@@ -43,6 +44,7 @@ pub const MIN_DISPERSION: f64 = 1e-8;
 
 /// A fitted variance-stabilising transformation.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vst {
     pub size_factors: Vec<f64>,
     /// Mean normalised count per feature.

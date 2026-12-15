@@ -4,6 +4,7 @@ use crate::{ChemoError, Result};
 
 /// How observations are assigned to cross-validation segments.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Folds {
     /// Observation `i` goes to segment `i mod k` (SIMCA's default).
     Interleaved(usize),

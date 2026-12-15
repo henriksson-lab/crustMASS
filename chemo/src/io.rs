@@ -11,6 +11,7 @@ use crate::{ChemoError, Result};
 
 /// A numeric table with row and column names.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Table {
     pub row_names: Vec<String>,
     pub col_names: Vec<String>,

@@ -18,6 +18,7 @@ pub const ZERO_VARIANCE: f64 = 2.22e-16;
 
 /// Column scaling. All variants except `None` centre the columns first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Scaling {
     /// Neither centring nor scaling.
     None,
@@ -32,6 +33,7 @@ pub enum Scaling {
 
 /// Fitted column centring and scaling: `(x - mean) / scale`.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColumnScaler {
     pub scaling: Scaling,
     /// Column means (zeros for [`Scaling::None`]).
@@ -152,6 +154,7 @@ pub fn mean_var(v: &[f64]) -> (f64, f64) {
 /// Entries that are zero after adding `offset` are handled by `zero`.
 /// Negative values are an error.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LogTransform {
     pub base: f64,
     pub offset: f64,
@@ -159,6 +162,7 @@ pub struct LogTransform {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ZeroHandling {
     /// Replace zeros by 1 (so they become 0 after the log), as R ropls does
     /// with `log10L = TRUE`.
@@ -222,6 +226,7 @@ pub fn glog(x: &Mat, lambda: f64) -> Mat {
 
 /// Row (sample) normalisation.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RowNorm {
     /// Divide each row by its total and multiply by the median total, so the
     /// data keep their overall magnitude.
@@ -295,6 +300,7 @@ pub fn normalize_rows(x: &Mat, method: &RowNorm) -> Result<(Mat, Vec<f64>)> {
 
 /// Missing-value imputation, per column.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Impute {
     /// Half of the column's smallest observed value (a common choice for
     /// values below the detection limit).
