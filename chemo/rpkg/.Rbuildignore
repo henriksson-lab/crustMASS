@@ -1,0 +1,3 @@
+^tools$
+^\.Rbuildignore$
+^src/rust/target$

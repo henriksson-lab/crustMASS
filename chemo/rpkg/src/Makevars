@@ -1,0 +1,23 @@
+# Cargo builds outside the source tree: set CHEMO_R_TARGET to choose where.
+CHEMO_R_TARGET ?= /husky/temp/chemo-r-target
+TARGET_DIR = $(CHEMO_R_TARGET)
+LIBDIR = $(TARGET_DIR)/release
+STATLIB = $(LIBDIR)/libchemo_r.a
+PKG_LIBS = -L$(LIBDIR) -lchemo_r
+
+all: $(SHLIB)
+
+# Always ask cargo (it rebuilds only what changed) and always relink: time
+# stamps of a target directory on another file system (NFS with a skewed
+# clock, or cargo's hard links) cannot be compared with the package's.
+$(SHLIB): $(STATLIB) FORCE
+
+$(STATLIB): FORCE
+	cargo build --lib --release --manifest-path=./rust/Cargo.toml --target-dir $(TARGET_DIR)
+
+FORCE:
+
+clean:
+	rm -f $(SHLIB) $(OBJECTS)
+
+.PHONY: all clean FORCE

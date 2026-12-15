@@ -1,0 +1,17 @@
+Package: chemo
+Type: Package
+Title: Multivariate Statistics: PCA, PLS, OPLS and Their Validation
+Version: 0.1.0
+Authors@R: person("Johan", "Henriksson", role = c("aut", "cre"),
+    email = "mahogny@areta.org")
+Description: R interface to the 'massrust-chemo' Rust library: column
+    scaling, principal component analysis, partial least squares (PLS,
+    PLS-DA), orthogonal PLS (OPLS, OPLS-DA, OPLS-EP), multilevel models for
+    paired and repeated designs, O2PLS and multiblock PLS, with SIMCA-style
+    cross-validation, permutation tests, CV-ANOVA, jack-knife intervals and
+    Hotelling T2 / DModX diagnostics. Missing values (NA) are allowed in X.
+License: Apache License (== 2.0)
+Encoding: UTF-8
+SystemRequirements: Cargo (Rust's package manager), rustc >= 1.88
+Suggests: ropls
+Config/chemo/rust-crate: src/rust

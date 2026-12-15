@@ -1,0 +1,23 @@
+useDynLib(chemo, .registration = TRUE)
+
+export(pca, pls, opls, opls_ep, o2pls, mbpls)
+export(paired_differences, within_subjects)
+export(permutation_test, jackknife, cv_anova, vip, s_plot, diagnostics)
+export(model_to_json, model_from_json)
+
+S3method(pls, default)
+S3method(pls, formula)
+S3method(opls, default)
+S3method(opls, formula)
+
+S3method(print, chemo_model)
+S3method(summary, chemo_model)
+S3method(print, chemo_permutation)
+S3method(predict, chemo_model)
+S3method(coef, chemo_model)
+S3method(fitted, chemo_model)
+S3method(scores, chemo_model)
+
+importFrom(stats, predict, coef, fitted, model.frame, model.response,
+           model.matrix, terms, na.pass)
+export(scores)
