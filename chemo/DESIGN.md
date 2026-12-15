@@ -205,6 +205,18 @@ Where we deliberately differ from ropls:
   scores (multiblock reports scores of undeflated blocks; we keep both
   conventions) to 1e-6.
 
+## Batch models
+
+No open implementation of batch evolution models exists to compare with
+(SIMCA's is proprietary). The observation-level model is a plain PLS,
+validated against ropls; `tests/batch.rs` checks the batch-specific parts
+against their definitions: with a grid on the observation times the
+trajectories equal the model's own scores, predictions, T2 and DModX;
+off-grid points are linear interpolations, also across batches of
+different length and maturity range; the control bands are the mean and
+sample standard deviation over batches at each grid point; the batch-level
+matrix unfolds component-major.
+
 ## References
 
 - NIPALS PCA/PLS with missing data: Wold et al. 2001; Nelson, Taylor and
