@@ -34,7 +34,7 @@ pub const NAMES: &[&str] = &[
     "explained_fraction",
 ];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Features {
     pub values: Vec<f32>,
     /// Observed apex retention time, s.

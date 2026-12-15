@@ -123,7 +123,7 @@ enum Command {
         mlp_seed: u64,
         /// MLP self-training rounds on the targets at 5% FDR under the best
         /// score so far (0: off).
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 8)]
         mlp_self_rounds: usize,
         /// Rescore with the fraction of fragments explained by co-eluting
         /// identifications (feature `explained_fraction`).
@@ -135,6 +135,23 @@ enum Command {
         /// Score with the linear model only.
         #[arg(long)]
         no_mlp: bool,
+    },
+    /// Development: score candidates written by a search run with
+    /// MASSDIA_DUMP_CANDIDATES again, and report identifications.
+    Rescore {
+        candidates: PathBuf,
+        #[arg(long)]
+        lib: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        mlp_self_rounds: usize,
+        #[arg(long, default_value_t = 5)]
+        mlp_ensemble: usize,
+        #[arg(long, default_value_t = 1)]
+        mlp_seed: u64,
+        #[arg(long, value_enum, default_value_t = pipeline::InitialScore::Combined)]
+        initial_score: pipeline::InitialScore,
+        #[arg(long, value_enum, default_value_t = pipeline::MlpTrain::Auto)]
+        mlp_train: pipeline::MlpTrain,
     },
     /// Load a DIA run and describe its windows and scans.
     Inspect {
@@ -203,6 +220,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{} precursors predicted in {:.1} s ({instrument}, NCE {nce})", c.library.precursors.len(), t.elapsed().as_secs_f64());
             let key = format!("{}; repredicted {instrument} NCE {nce}", c.key);
             speclib::Cached { key, library: c.library, speclib: sl }.save(&out)?;
+        }
+        Command::Rescore { candidates, lib, mlp_self_rounds, mlp_ensemble, mlp_seed, initial_score, mlp_train } => {
+            let c = speclib::Cached::load(&lib)?;
+            let f = std::io::BufReader::new(std::fs::File::open(&candidates)?);
+            let cands: Vec<pipeline::Scored> = bincode::deserialize_from(f).map_err(std::io::Error::other)?;
+            let t = std::time::Instant::now();
+            let p = pipeline::SearchParams { mlp_self_rounds, mlp_ensemble, mlp_seed, initial_score, mlp_train, ..Default::default() };
+            let res = pipeline::score(&cands, &c.library, &p);
+            let ids = res.iter().filter(|r| !r.decoy && r.q <= 0.01).count();
+            println!("{ids} target precursors at 1% FDR ({} candidates, {} scored); {:.1} s", cands.len(), res.len(), t.elapsed().as_secs_f64());
         }
         Command::Merge { lib, extra, out } => {
             let a = speclib::Cached::load(&lib)?;

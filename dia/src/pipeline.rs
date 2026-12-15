@@ -80,7 +80,7 @@ impl Default for SearchParams {
             mlp_hidden: vec![64, 32],
             mlp_ensemble: 5,
             mlp_seed: 1,
-            mlp_self_rounds: 2,
+            mlp_self_rounds: 8,
             self_train_fdr: 0.05,
             explained: false,
             initial_score: InitialScore::Combined,
@@ -178,7 +178,7 @@ impl Calibration {
 }
 
 /// One scored candidate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Scored {
     pub precursor: u32,
     pub features: Features,
@@ -289,7 +289,7 @@ fn extract(run: &DiaRun, lib: &Library, sl: &SpecLib, windows: &[Option<u32>], w
 /// candidate per precursor by the current score, computes q-values, fits
 /// an LDA on targets below `train_fdr` against decoys, and rescores every
 /// candidate. Returns the best candidate per precursor with score and q.
-fn score(cands: &[Scored], lib: &Library, p: &SearchParams) -> Vec<PrecursorResult> {
+pub fn score(cands: &[Scored], lib: &Library, p: &SearchParams) -> Vec<PrecursorResult> {
     if cands.is_empty() {
         return Vec::new();
     }
@@ -673,6 +673,16 @@ pub fn search(run: &DiaRun, lib: &Library, sl: &SpecLib, p: &SearchParams) -> (C
     let all: Vec<usize> = (0..lib.precursors.len()).collect();
     let mut cands = extract(run, lib, sl, &windows, &all, &cal, p, cycle, false);
     info!("main pass: {} candidates", cands.len());
+    // development: keep the candidates for `massdia rescore`
+    if let Ok(path) = std::env::var("MASSDIA_DUMP_CANDIDATES") {
+        match std::fs::File::create(&path).map(std::io::BufWriter::new) {
+            Ok(f) => match bincode::serialize_into(f, &cands) {
+                Ok(()) => info!("candidates written to {path}"),
+                Err(e) => log::warn!("candidates not written: {e}"),
+            },
+            Err(e) => log::warn!("candidates not written: {e}"),
+        }
+    }
     let mut res = score(&cands, lib, p);
     if p.explained {
         explained(&mut cands, &res, lib, sl, &windows, p, cal.ppm);
