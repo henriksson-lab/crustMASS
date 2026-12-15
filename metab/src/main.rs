@@ -108,6 +108,9 @@ enum Cmd {
         /// Instrument class of the runs: orbitrap, tof, iontrap or other.
         #[arg(long, default_value = "orbitrap")]
         instrument: String,
+        /// Rank by the fingerprint alone, without the candidate prior.
+        #[arg(long)]
+        no_prior: bool,
     },
     /// Prepare a spectral library for fast identity search: spectra cleaned,
     /// weighted and sorted by precursor m/z, with their decoys, in one file
@@ -380,21 +383,24 @@ fn main() -> std::io::Result<()> {
                 next_id += n;
             }
         }
-        Cmd::Structures { inputs, model, candidates, out, ppm, top, instrument } => {
+        Cmd::Structures { inputs, model, candidates, out, ppm, top, instrument, no_prior } => {
             use massrust_metab::formula_score::IonType;
-            use massrust_metab::structure::{clean_query, Candidates, Instrument, Model};
-            use std::io::Write;
+            use massrust_metab::structure::{clean_query, Candidates, Instrument, Model, Ranked};
             use rayon::prelude::*;
+            use std::io::Write;
             let inst = Instrument::parse(&instrument)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown instrument {instrument}")))?;
             let model = Model::open(&model)?;
             let cands = Candidates::open(&candidates)?;
-            log::info!("{} candidate structures", cands.len());
-            let mut w = BufWriter::new(File::create(&out)?);
-            writeln!(
-                w,
-                "run\tfeature_id\tpolarity\tmz\trt\tn_ms2\tion\tneutral_mass\trank\tscore\tscore_gap\tn_candidates\tinchikey\tname\tformula\tmass_ppm\tsmiles\tsources"
-            )?;
+            let weights = if no_prior { vec![0.0; cands.prior_names.len()] } else { cands.prior_weights(&model.prior_weights) };
+            log::info!(
+                "{} candidate structures; score scale {}, prior {}",
+                cands.len(),
+                model.score_scale,
+                cands.prior_names.iter().zip(&weights).map(|(n, w)| format!("{n} {w:+.3}")).collect::<Vec<_>>().join(", ")
+            );
+            // one entry per feature: (leading columns, candidates)
+            let mut feats: Vec<(String, Vec<Ranked>)> = Vec::new();
             let fp = FeatureParams::new();
             let mut next_id = 1;
             for input in &inputs {
@@ -403,11 +409,11 @@ fn main() -> std::io::Result<()> {
                     let (f, _) = features_of(&mut run, &fp, &cal);
                     let pol = run.polarity;
                     let t = Instant::now();
-                    let rows: Vec<Vec<String>> = f
+                    let found: Vec<(String, Vec<Ranked>)> = f
                         .par_iter()
                         .enumerate()
                         .filter(|(_, x)| !x.ms2.is_empty() && pol != 0)
-                        .map(|(fi, x)| {
+                        .filter_map(|(fi, x)| {
                             let ion = x
                                 .adduct
                                 .as_ref()
@@ -427,49 +433,82 @@ fn main() -> std::io::Result<()> {
                                 k += 1;
                             }
                             if k == 0 {
-                                return Vec::new();
+                                return None;
                             }
                             z.iter_mut().for_each(|v| *v /= k as f32);
                             let neutral = ion.neutral_mass(x.mz());
-                            let ranked = cands.rank(neutral, ppm, &z);
-                            let t = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-                            ranked
-                                .iter()
-                                .take(top)
-                                .enumerate()
-                                .map(|(r, &(ci, sc))| {
-                                    let c = cands.get(ci);
-                                    let gap = ranked.get(r + 1).map_or(String::new(), |n| format!("{:.2}", sc - n.1));
-                                    format!(
-                                        "{label}\t{}\t{pol}\t{:.5}\t{:.2}\t{}\t{}\t{:.5}\t{}\t{:.2}\t{gap}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}",
-                                        next_id + fi,
-                                        x.mz(),
-                                        x.rt(),
-                                        k,
-                                        ion.name,
-                                        neutral,
-                                        r + 1,
-                                        sc,
-                                        ranked.len(),
-                                        t(c.inchikey),
-                                        t(c.name),
-                                        t(c.formula),
-                                        (neutral - c.mass) / c.mass * 1e6,
-                                        t(c.smiles),
-                                        t(c.sources)
-                                    )
-                                })
-                                .collect()
+                            let ranked = cands.rank_with(neutral, ppm, &z, model.score_scale, &weights);
+                            if ranked.is_empty() {
+                                return None;
+                            }
+                            let lead = format!(
+                                "{label}\t{}\t{pol}\t{:.5}\t{:.2}\t{k}\t{}\t{neutral:.5}\t{}",
+                                next_id + fi,
+                                x.mz(),
+                                x.rt(),
+                                ion.name,
+                                ranked.len()
+                            );
+                            Some((lead, ranked.into_iter().take(top.max(2)).collect()))
                         })
                         .collect();
-                    let n_feat = rows.iter().filter(|r| !r.is_empty()).count();
-                    for r in rows.into_iter().flatten() {
-                        writeln!(w, "{r}")?;
-                    }
-                    log::info!("{label} (polarity {pol}): {n_feat} features with candidates in {:.1} s", t.elapsed().as_secs_f64());
+                    log::info!("{label} (polarity {pol}): {} features with candidates in {:.1} s", found.len(), t.elapsed().as_secs_f64());
+                    feats.extend(found);
                     next_id += f.len();
                 }
             }
+            // estimated FDR of the top-1 candidates: features sorted by top-1
+            // probability, the mean of (1 - p) over those at least as confident
+            let mut order: Vec<usize> = (0..feats.len()).collect();
+            order.sort_by(|&a, &b| feats[b].1[0].probability.total_cmp(&feats[a].1[0].probability));
+            let mut fdr = vec![0f64; feats.len()];
+            let mut sum = 0.0;
+            for (n, &i) in order.iter().enumerate() {
+                sum += 1.0 - feats[i].1[0].probability as f64;
+                fdr[i] = sum / (n + 1) as f64;
+            }
+            // make it monotone in the order of acceptance
+            let mut m = f64::INFINITY;
+            for &i in order.iter().rev() {
+                m = m.min(fdr[i]);
+                fdr[i] = m;
+            }
+            let mut w = BufWriter::new(File::create(&out)?);
+            writeln!(
+                w,
+                "run\tfeature_id\tpolarity\tmz\trt\tn_ms2\tion\tneutral_mass\tn_candidates\ttop1_probability\testimated_fdr\trank\tprobability\tscore\tfingerprint_score\tprior_score\tinchikey\tname\tformula\tmass_ppm\tsmiles\tsources"
+            )?;
+            let t = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            for (fi, (lead, ranked)) in feats.iter().enumerate() {
+                let neutral: f64 = lead.split('\t').nth(7).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                for (r, c) in ranked.iter().take(top).enumerate() {
+                    let cand = cands.get(c.index);
+                    writeln!(
+                        w,
+                        "{lead}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.3}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{:.2}\t{}\t{}",
+                        ranked[0].probability,
+                        fdr[fi],
+                        r + 1,
+                        c.probability,
+                        c.total,
+                        c.fingerprint,
+                        c.prior,
+                        t(cand.inchikey),
+                        t(cand.name),
+                        t(cand.formula),
+                        (neutral - cand.mass) / cand.mass * 1e6,
+                        t(cand.smiles),
+                        t(cand.sources)
+                    )?;
+                }
+            }
+            let accepted = |q: f64| fdr.iter().filter(|&&f| f <= q).count();
+            log::info!(
+                "{} features ranked; estimated FDR of the top candidate <= 0.1: {}, <= 0.2: {}",
+                feats.len(),
+                accepted(0.1),
+                accepted(0.2)
+            );
         }
         Cmd::Index { library, out, decoys, decoy_seed, unweighted, filter } => {
             use massrust_metab::annotate::AnnotateParams;

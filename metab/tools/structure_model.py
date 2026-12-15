@@ -16,14 +16,17 @@ tools.
 Subcommands:
   fingerprints DATA_DIR            -> DATA_DIR/fp.npy, fp_keys.txt, fp_formula.txt
   featurize DATA_DIR               -> DATA_DIR/feat_*.npy
-  train DATA_DIR OUT_DIR [--holdout LISTS_DIR] [--epochs N] [--device cuda]
-  export OUT_DIR                   -> OUT_DIR/model.bin (for the Rust side)
+  train DATA_DIR OUT_DIR [--holdout LISTS_DIR] [--epochs N] [--mass] [--per-structure K]
+  export OUT_DIR [--data DATA_DIR] -> OUT_DIR/model.bin with ranker.json (for the Rust side)
   candidates OUT.mscand TSV...     -> candidate structure file (for the Rust side)
+  evaluate DATA_DIR OUT_DIR CANDIDATES.mscand [--holdout LISTS_DIR]
+                                   -> OUT_DIR/ranker.json (score scale, prior weights)
 
-Candidate TSVs have a header with at least `smiles`, and optionally `id`,
-`name`, `inchikey`, `source`/`sources` columns (structures.tsv of the
-training data works too). Structures are deduplicated by the first InChIKey
-block (computed by RDKit), first file first.
+Candidate TSVs (`tools/candidate_sources.py`) have a header with at least
+`smiles`, and optionally `id`, `name`, `inchikey`, `source`/`sources`,
+`pubmed_count`, `patent_count`, `annotation_count`. Structures are
+deduplicated by the first InChIKey block (computed by RDKit), first file
+first; sources are merged, counts take the maximum.
 """
 
 import argparse
@@ -43,6 +46,8 @@ FRAG_MAX = 1500.0
 LOSS_MAX = 500.0
 N_FRAG = int(FRAG_MAX / FRAG_BIN)
 N_LOSS = int(LOSS_MAX / FRAG_BIN)
+# per-candidate features of the structure prior (section `prior`, f32)
+PRIOR_FEATURES = ["log_pubmed", "log_patent", "annotation_types", "in_pubchemlite", "in_chebi", "in_coconut"]
 ADDUCTS = ["[M+H]+", "[M-H]-", "[M+Na]+", "[M+NH4]+", "[M]+", "[M+K]+", "[M-H2O+H]+", "[M+H-H2O]+",
            "[M+FA-H]-", "[M+Cl]-", "[M-H-H2O]-", "[2M+H]+", "[2M-H]-", "[2M+Na]+", "[M+2H]2+", "[M-2H]2-",
            "[M+CH3COO]-", "[M+HCOO]-", "[M]-", "[M+Hac-H]-"]
@@ -171,8 +176,17 @@ def fold_of(key):
     return int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % 20
 
 
-def build_model(torch, hidden=1024, emb=512, drop=0.2):
+MASS_BIN = 10.0
+N_MASS = 200
+
+
+def mass_bins(prec):
+    return np.clip((np.asarray(prec) / MASS_BIN).astype(np.int64), 0, N_MASS - 1)
+
+
+def build_model(torch, hidden=1024, emb=512, drop=0.2, mass=False):
     nn = torch.nn
+    extra = 32 + (16 if mass else 0)
 
     class Net(nn.Module):
         def __init__(self):
@@ -181,16 +195,20 @@ def build_model(torch, hidden=1024, emb=512, drop=0.2):
             self.adduct = nn.Embedding(len(ADDUCTS) + 1, 16)
             self.inst = nn.Embedding(4, 8)
             self.pol = nn.Embedding(2, 8)
+            if mass:
+                self.mass = nn.Embedding(N_MASS, 16)
             self.mlp = nn.Sequential(
-                nn.LayerNorm(emb + 32), nn.Linear(emb + 32, hidden), nn.GELU(), nn.Dropout(drop),
+                nn.LayerNorm(emb + extra), nn.Linear(emb + extra, hidden), nn.GELU(), nn.Dropout(drop),
                 nn.Linear(hidden, hidden), nn.GELU(), nn.Dropout(drop),
                 nn.Linear(hidden, N_BITS))
 
         def forward(self, idx, off, w, meta):
             x = self.peaks(idx, off, per_sample_weights=w)
             pol = (meta[:, 0] > 0).long()
-            x = torch.cat([x, self.adduct(meta[:, 1].long()), self.inst(meta[:, 2].long()), self.pol(pol)], 1)
-            return self.mlp(x)
+            parts = [x, self.adduct(meta[:, 1].long()), self.inst(meta[:, 2].long()), self.pol(pol)]
+            if mass:
+                parts.append(self.mass(meta[:, 3].long()))
+            return self.mlp(torch.cat(parts, 1))
 
     return Net()
 
@@ -198,6 +216,8 @@ def build_model(torch, hidden=1024, emb=512, drop=0.2):
 def load(a):
     d = a.data
     feat = {k: np.load(os.path.join(d, f"feat_{k}.npy")) for k in ["offsets", "index", "weight", "meta"]}
+    prec = np.load(os.path.join(d, "feat_prec.npy"))
+    feat["meta"] = np.concatenate([feat["meta"].astype(np.int64), mass_bins(prec)[:, None]], 1)
     skeys = open(os.path.join(d, "feat_keys.txt")).read().split()
     fkeys = open(os.path.join(d, "fp_keys.txt")).read().split()
     formulas = open(os.path.join(d, "fp_formula.txt")).read().split("\n")[:len(fkeys)]
@@ -212,7 +232,7 @@ def batch(feat, rows, torch, dev):
     w = np.concatenate([feat["weight"][s:e] for s, e in zip(starts, ends)])
     o = np.concatenate([[0], np.cumsum(ends - starts)[:-1]])
     return (torch.from_numpy(idx.astype(np.int64)).to(dev), torch.from_numpy(o.astype(np.int64)).to(dev),
-            torch.from_numpy(w).to(dev), torch.from_numpy(feat["meta"][rows].astype(np.int64)).to(dev))
+            torch.from_numpy(w).to(dev), torch.from_numpy(np.ascontiguousarray(feat["meta"][rows]).astype(np.int64)).to(dev))
 
 
 def predict(model, feat, rows, torch, dev, bs=4096):
@@ -270,11 +290,29 @@ def cmd_train(a):
         by_f.setdefault(f, []).append(i)
     by_f = {k: np.array(v) for k, v in by_f.items()}
     fp_t = torch.from_numpy(fp.astype(np.float32))
-    model = build_model(torch).to(dev)
+    model = build_model(torch, mass=a.mass).to(dev)
+    os.makedirs(a.out, exist_ok=True)
+    import json
+    with open(os.path.join(a.out, "config.json"), "w") as f:
+        json.dump({"mass": a.mass, "per_structure": a.per_structure}, f)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
-    steps = a.epochs * (len(train) // a.batch)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.05)
+
+    def epoch_rows():
+        """Training spectra of one epoch: all, or at most per_structure per structure."""
+        perm = rng.permutation(train)
+        if a.per_structure <= 0:
+            return perm
+        t = target[perm]
+        order = np.argsort(t, kind="stable")
+        ts = t[order]
+        start = np.r_[0, np.flatnonzero(ts[1:] != ts[:-1]) + 1]
+        rank = np.arange(len(ts)) - np.repeat(start, np.diff(np.r_[start, len(ts)]))
+        keep = perm[order[rank < a.per_structure]]
+        return rng.permutation(keep)
+
     rng = np.random.default_rng(0)
+    steps = a.epochs * (len(epoch_rows()) // a.batch)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=steps, pct_start=0.05)
     lossf = torch.nn.BCEWithLogitsLoss()
     step = 0
     os.makedirs(a.out, exist_ok=True)
@@ -291,7 +329,7 @@ def cmd_train(a):
     val_s = subset(val, 3000)
     for ep in range(a.epochs):
         model.train()
-        perm = rng.permutation(train)
+        perm = epoch_rows()
         t = time.time()
         tot = 0.0
         for i in range(0, len(perm) - a.batch + 1, a.batch):
@@ -321,10 +359,19 @@ def cmd_train(a):
 def cmd_export(a):
     """Weights as little-endian f32 arrays with a text header (model.bin)."""
     import torch
-    sd = torch.load(os.path.join(a.out, "model.pt"), map_location="cpu")
+    import json
+    model, cfg = load_trained(a.out, torch, "cpu")
+    sd = model.state_dict()
     names = list(sd.keys())
     head = [f"structure-model 1", f"n_frag {N_FRAG}", f"n_loss {N_LOSS}", f"frag_bin {FRAG_BIN}",
             f"n_morgan {N_MORGAN}", f"n_maccs {N_MACCS}", "adducts " + " ".join(ADDUCTS)]
+    if cfg["mass"]:
+        head.append(f"mass_bin {MASS_BIN}")
+    rp = os.path.join(a.out, "ranker.json")
+    if os.path.exists(rp):
+        r = json.load(open(rp))
+        head.append(f"score_scale {r['score_scale']:.8g}")
+        head += [f"prior_weight {k} {v:.8g}" for k, v in r["prior"].items()]
     blobs = []
     for n in names:
         t = sd[n].float().numpy()
@@ -340,8 +387,6 @@ def cmd_export(a):
     print(f"{len(names)} tensors exported", file=sys.stderr)
     if a.data:
         # reference logits for a few spectra, to check the Rust forward pass
-        model = build_model(torch)
-        model.load_state_dict(sd)
         model.eval()
         lines = []
         with open(os.path.join(a.data, "spectra.tsv")) as f:
@@ -354,7 +399,7 @@ def cmd_export(a):
         k, po, pr, ad, ins, of, ix, wt = _parse_chunk(lines)
         feat = {"offsets": np.array(of, np.int64), "index": np.array(ix, np.int32),
                 "weight": np.sqrt(np.array(wt, np.float32)),
-                "meta": np.stack([np.array(po), np.array(ad), np.array(ins)], 1).astype(np.int16)}
+                "meta": np.stack([np.array(po), np.array(ad), np.array(ins), mass_bins(pr)], 1).astype(np.int64)}
         z = predict(model, feat, np.arange(len(lines)), torch, "cpu")
         with open(os.path.join(a.out, "check.tsv"), "w") as f:
             for line, zz, inst in zip(lines, z, ins):
@@ -383,36 +428,54 @@ def cmd_candidates(a):
     """Binary candidate file: magic MSCAND01, u64 header length, text header
     with `section <name> <offset> <bytes>` lines; sections (64-byte aligned):
     mass (f64, ascending monoisotopic neutral mass), fp (u8, n x fp_bytes,
-    packed bits, Morgan then MACCS), offsets (u64, n x 5 + 1) and strings
-    (UTF-8: InChIKey, name, SMILES, formula, sources per structure)."""
+    packed bits, Morgan then MACCS), offsets (u64, n x 5 + 1), strings
+    (UTF-8: InChIKey, name, SMILES, formula, sources per structure) and
+    prior (f32, n x len(PRIOR_FEATURES): log1p PubMed and patent counts and
+    annotation types from PubChemLite, membership of PubChemLite, ChEBI and
+    COCONUT). An argument `label=path` names the source of every row of
+    that file (e.g. `library=structures.tsv`)."""
     import csv
     rows = []
-    for fn in a.tsv:
+    def num(r, k):
+        try:
+            return float(r.get(k) or 0)
+        except ValueError:
+            return 0.0
+    for arg in a.tsv:
+        label, fn = arg.split("=", 1) if "=" in arg and not os.path.exists(arg) else (None, arg)
         with open(fn, newline="", encoding="utf-8", errors="replace") as f:
             rd = csv.DictReader(f, delimiter="\t")
             for r in rd:
                 smi = (r.get("smiles") or "").strip()
                 if not smi:
                     continue
-                src = r.get("sources") or r.get("source") or os.path.basename(fn)
-                rows.append((r.get("id") or "", (r.get("name") or "").replace("\t", " "), smi, src))
+                src = label or r.get("sources") or r.get("source") or os.path.basename(fn)
+                rows.append((r.get("id") or "", (r.get("name") or "").replace("\t", " "), smi, src,
+                             (num(r, "pubmed_count"), num(r, "patent_count"), num(r, "annotation_count"))))
     t = time.time()
     with Pool(a.procs) as p:
         res = p.map(_cand_one, rows, chunksize=2000)
-    seen, out = {}, []
-    for r in res:
+    seen, out, counts = {}, [], []
+    for r, row in zip(res, rows):
         if r is None:
             continue
         k = r[0][:14]
         if k in seen:
             j = seen[k]
-            srcs = set(out[j][6].split(","))
-            if r[6] not in srcs:
-                out[j] = out[j][:6] + (out[j][6] + "," + r[6],)
+            srcs = out[j][6].split(",")
+            new = [x for x in r[6].split(",") if x not in srcs]
+            if new:
+                out[j] = out[j][:6] + (",".join(srcs + new),)
+            if not out[j][1] and r[1]:
+                out[j] = (out[j][0], r[1]) + out[j][2:]
+            counts[j] = tuple(max(x, y) for x, y in zip(counts[j], row[4]))
             continue
         seen[k] = len(out)
         out.append(r)
-    out.sort(key=lambda x: x[4])
+        counts.append(row[4])
+    order = sorted(range(len(out)), key=lambda i: out[i][4])
+    out = [out[i] for i in order]
+    counts = [counts[i] for i in order]
     n = len(out)
     fp_bytes = (N_BITS + 7) // 8
     mass = np.array([x[4] for x in out], dtype="<f8")
@@ -423,11 +486,18 @@ def cmd_candidates(a):
         for fld in (x[0], x[1], x[2], x[3], x[6]):
             strings += fld.encode("utf-8")
             offs.append(len(strings))
-    secs = [("mass", mass.tobytes()), ("fp", fp.tobytes()), ("offsets", np.array(offs, dtype="<u8").tobytes()), ("strings", bytes(strings))]
+    prior = np.zeros((n, len(PRIOR_FEATURES)), dtype="<f4")
+    for i, (x, c) in enumerate(zip(out, counts)):
+        srcs = set(x[6].split(","))
+        prior[i] = [np.log1p(c[0]), np.log1p(c[1]), c[2],
+                    "pubchemlite" in srcs, "chebi" in srcs, "coconut" in srcs]
+    secs = [("mass", mass.tobytes()), ("fp", fp.tobytes()), ("offsets", np.array(offs, dtype="<u8").tobytes()),
+            ("strings", bytes(strings)), ("prior", prior.tobytes())]
 
     def header(shift):
         h = [f"format massmetab-candidates 1", f"n {n}", f"n_bits {N_BITS}", f"fp_bytes {fp_bytes}",
-             f"n_morgan {N_MORGAN}", f"n_maccs {N_MACCS}", "fingerprint rdkit-morgan2-2048+maccs"]
+             f"n_morgan {N_MORGAN}", f"n_maccs {N_MACCS}", "fingerprint rdkit-morgan2-2048+maccs",
+             "prior_features " + " ".join(PRIOR_FEATURES)]
         off = 0
         for name, b in secs:
             off = (off + 63) // 64 * 64
@@ -454,6 +524,168 @@ def cmd_candidates(a):
     print(f"{n} candidate structures from {len(rows)} rows written in {time.time() - t:.0f} s", file=sys.stderr)
 
 
+def read_mscand(path):
+    """The candidate file as numpy arrays (memory-mapped) and its header."""
+    with open(path, "rb") as f:
+        if f.read(8) != b"MSCAND01":
+            sys.exit(f"{path}: not a candidate file")
+        hl = int.from_bytes(f.read(8), "little")
+        head = f.read(hl).decode()
+    kv, sec = {}, {}
+    for line in head.splitlines():
+        k, _, v = line.partition(" ")
+        if k == "section":
+            n, o, ln = v.split()
+            sec[n] = (int(o), int(ln))
+        else:
+            kv[k] = v
+    n, fpb = int(kv["n"]), int(kv["fp_bytes"])
+    mm = np.memmap(path, dtype=np.uint8, mode="r")
+    c = {"n": n, "header": kv,
+         "mass": mm[sec["mass"][0]:sum(sec["mass"])].view("<f8"),
+         "fp": mm[sec["fp"][0]:sum(sec["fp"])].reshape(n, fpb),
+         "offsets": mm[sec["offsets"][0]:sum(sec["offsets"])].view("<u8"),
+         "strings": mm[sec["strings"][0]:sum(sec["strings"])]}
+    if "prior" in sec:
+        names = kv["prior_features"].split()
+        c["prior"] = mm[sec["prior"][0]:sum(sec["prior"])].view("<f4").reshape(n, len(names))
+        c["prior_names"] = names
+    return c
+
+
+def cand_field(c, i, k):
+    o = c["offsets"]
+    return bytes(c["strings"][o[i * 5 + k]:o[i * 5 + k + 1]]).decode()
+
+
+def load_trained(out, torch, dev):
+    import json
+    cfg = {"mass": False}
+    p = os.path.join(out, "config.json")
+    if os.path.exists(p):
+        cfg.update(json.load(open(p)))
+    model = build_model(torch, mass=cfg["mass"])
+    model.load_state_dict(torch.load(os.path.join(out, "model.pt"), map_location="cpu"))
+    return model.to(dev), cfg
+
+
+def fit_ranker(queries, n_prior, torch, l2=1e-3):
+    """Conditional logit over each query's candidates: total = a * score +
+    prior . w; maximises the log-probability of the true candidate."""
+    a = torch.tensor([0.1], requires_grad=True)
+    w = torch.zeros(n_prior, requires_grad=True)
+    nq, mc = len(queries), max(len(q["score"]) for q in queries)
+    S = torch.zeros(nq, mc)
+    P = torch.zeros(nq, mc, n_prior)
+    M = torch.full((nq, mc), float("-inf"))
+    for i, q in enumerate(queries):
+        k = len(q["score"])
+        S[i, :k] = torch.from_numpy(q["score"])
+        P[i, :k] = torch.from_numpy(np.ascontiguousarray(q["prior"][:, :n_prior]))
+        M[i, :k] = 0
+    T = torch.tensor([q["true"] for q in queries])
+    opt = torch.optim.LBFGS([a, w], max_iter=200, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        z = a * S + P @ w + M
+        loss = -torch.log_softmax(z, 1)[torch.arange(nq), T].mean() + l2 * (w * w).sum()
+        loss.backward()
+        return loss
+    opt.step(closure)
+    return float(a.detach()), w.detach().numpy().astype(np.float64)
+
+
+def apply_ranker(q, a, w):
+    z = a * q["score"].astype(np.float64) + q["prior"].astype(np.float64) @ w
+    z -= z.max()
+    p = np.exp(z)
+    p /= p.sum()
+    order = np.argsort(-z, kind="stable")
+    rank = 1 + int((z > z[q["true"]]).sum())
+    return rank, p[order[0]], order[0] == q["true"]
+
+
+def calibration(rows, name):
+    """rows: (p_top1, top1 correct)."""
+    p = np.array([r[0] for r in rows])
+    c = np.array([r[1] for r in rows], dtype=float)
+    print(f"{name}: calibration of P(top-1 correct)")
+    print("| P(top-1) | n | mean P | observed |\n|---|---:|---:|---:|")
+    for lo, hi in [(0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 0.95), (0.95, 1.01)]:
+        m = (p >= lo) & (p < hi)
+        if m.any():
+            print(f"| {lo:.2f}-{min(hi, 1):.2f} | {m.sum()} | {p[m].mean():.3f} | {c[m].mean():.3f} |")
+    # accepting the most confident first: estimated against observed false fraction
+    o = np.argsort(-p)
+    est = np.cumsum(1 - p[o]) / np.arange(1, len(p) + 1)
+    obs = np.cumsum(1 - c[o]) / np.arange(1, len(p) + 1)
+    for t in [0.05, 0.1, 0.2, 0.3]:
+        k = int((est <= t).sum())
+        if k:
+            print(f"  estimated FDR <= {t}: {k} accepted ({100 * k / len(p):.1f}%), observed FDR {obs[k - 1]:.3f}")
+    sys.stdout.flush()
+
+
+def cmd_evaluate(a):
+    """Rank validation and test spectra against a candidate file; fit the
+    ranker (score scale, prior weights) on validation; report test."""
+    import json
+    import torch
+    dev = a.device
+    feat, skeys, fkeys, formulas, fp = load(a)
+    c = read_mscand(a.candidates)
+    n_prior = len(c.get("prior_names", []))
+    key_idx = {}
+    for i in range(c["n"]):
+        key_idx.setdefault(cand_field(c, i, 0)[:14], i)
+    in_db = (c["prior"][:, 3:6].sum(1) > 0) if n_prior else np.ones(c["n"], bool)
+    hold = holdout_keys(a.holdout) if a.holdout else set()
+    folds = np.array([fold_of(k) for k in skeys])
+    model, cfg = load_trained(a.out, torch, dev)
+    rng = np.random.default_rng(1)
+    res = {}
+    for split, fold in [("validation", 1), ("test", 0)]:
+        rows, seen = [], set()
+        for r in rng.permutation(np.where(folds == fold)[0]):
+            k = skeys[r]
+            if k in seen or k in hold or k not in key_idx or not in_db[key_idx[k]]:
+                continue
+            seen.add(k)
+            rows.append(r)
+            if len(rows) >= a.n:
+                break
+        rows = np.array(rows)
+        z = predict(model, feat, rows, torch, dev)
+        qs = []
+        for r, zz in zip(rows, z):
+            t = key_idx[skeys[r]]
+            m = c["mass"][t]
+            lo, hi = np.searchsorted(c["mass"], [m * (1 - a.ppm * 1e-6), m * (1 + a.ppm * 1e-6)], side="left")
+            hi = np.searchsorted(c["mass"], m * (1 + a.ppm * 1e-6), side="right")
+            idx = np.arange(lo, hi)[in_db[lo:hi]]
+            bits = np.unpackbits(c["fp"][idx], axis=1)[:, :N_BITS].astype(np.float32)
+            qs.append({"score": bits @ zz, "true": int(np.where(idx == t)[0][0]),
+                       "prior": np.asarray(c["prior"][idx], dtype=np.float32) if n_prior else np.zeros((len(idx), 0), np.float32)})
+        res[split] = qs
+        print(f"{split}: {len(qs)} queries, median {np.median([len(q['score']) for q in qs]):.0f} candidates", file=sys.stderr)
+    sc, _ = fit_ranker(res["validation"], 0, torch)
+    a_, w = fit_ranker(res["validation"], n_prior, torch) if n_prior else (sc, np.zeros(0))
+    print(f"score scale without prior {sc:.4f}; with prior {a_:.4f}, weights " +
+          ", ".join(f"{nm} {v:+.3f}" for nm, v in zip(c.get("prior_names", []), w)))
+    for label, (aa, ww) in [("fingerprint only", (sc, np.zeros(n_prior))), ("fingerprint + prior", (a_, w)),
+                            ("prior only", (0.0, w))]:
+        out = [apply_ranker(q, aa, ww) for q in res["test"]]
+        ranks = np.array([o[0] for o in out])
+        ncand = np.array([len(q["score"]) for q in res["test"]])
+        report(f"test, {label}", ranks, ncand)
+        if label != "prior only":
+            calibration([(o[1], o[2]) for o in out], f"test, {label}")
+    with open(os.path.join(a.out, "ranker.json"), "w") as f:
+        json.dump({"score_scale": a_, "prior": dict(zip(c.get("prior_names", []), map(float, w))),
+                   "score_scale_no_prior": sc, "candidates": os.path.basename(a.candidates), "ppm": a.ppm}, f, indent=1)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -469,16 +701,26 @@ def main():
     q.add_argument("--batch", type=int, default=1024)
     q.add_argument("--lr", type=float, default=2e-3)
     q.add_argument("--device", default="cuda")
+    q.add_argument("--mass", action="store_true", help="precursor mass embedding as input")
+    q.add_argument("--per-structure", type=int, default=0, help="at most this many spectra per structure and epoch")
     q = sp.add_parser("export")
     q.add_argument("out")
     q.add_argument("--data", help="training data directory, for reference logits (check.tsv)")
+    q = sp.add_parser("evaluate")
+    q.add_argument("data")
+    q.add_argument("out")
+    q.add_argument("candidates")
+    q.add_argument("--holdout")
+    q.add_argument("--ppm", type=float, default=5.0)
+    q.add_argument("--n", type=int, default=4000, help="queries per split")
+    q.add_argument("--device", default="cuda")
     q = sp.add_parser("candidates")
     q.add_argument("out")
     q.add_argument("tsv", nargs="+")
     q.add_argument("--procs", type=int, default=24)
     a = p.parse_args()
     {"fingerprints": cmd_fingerprints, "featurize": cmd_featurize, "train": cmd_train, "export": cmd_export,
-     "candidates": cmd_candidates}[a.cmd](a)
+     "candidates": cmd_candidates, "evaluate": cmd_evaluate}[a.cmd](a)
 
 
 if __name__ == "__main__":

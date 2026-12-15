@@ -53,6 +53,12 @@ fn read_mix(path: &Path) -> std::io::Result<Vec<(String, f64)>> {
         .collect())
 }
 
+/// Per feature and mode: rank of the true compound (None if not ranked),
+/// candidates, polarity, top-1 probability.
+type Outcome = (Option<usize>, usize, i8, f32);
+/// Per mode: rank, top-1 probability, candidates; and whether the true compound is a candidate.
+type FeatureResult = ([(Option<usize>, f32, usize); 3], bool);
+
 fn main() -> std::io::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let model = Model::open(Path::new(&a[1]))?;
@@ -61,8 +67,18 @@ fn main() -> std::io::Result<()> {
     let ppm: f64 = a[4].parse().unwrap();
     eprintln!("{} candidates, {} fingerprint bits", cands.len(), model.n_bits);
     let cand_keys: HashSet<String> = (0..cands.len()).map(|i| cands.get(i).inchikey.get(..14).unwrap_or("").to_string()).collect();
-    // (rank or None if the true compound is not a candidate, candidates, polarity)
-    let mut results: Vec<(Option<usize>, usize, i8)> = Vec::new();
+    let weights = cands.prior_weights(&model.prior_weights);
+    let none = vec![0.0; weights.len()];
+    eprintln!("score scale {}, prior weights {:?}", model.score_scale, weights);
+    // per mode (fingerprint only, with prior): (rank or None, candidates, polarity, top-1 probability)
+    // mode 2: with prior, only candidates of a mix compound's formula (oracle upper bound for a formula filter)
+    let mut results: [Vec<Outcome>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let formula_of: std::collections::HashMap<String, String> = (0..cands.len())
+        .map(|i| {
+            let c = cands.get(i);
+            (c.inchikey.get(..14).unwrap_or("").to_string(), c.formula.to_string())
+        })
+        .collect();
     let mut n_true_absent = 0;
     for path in &a[5..] {
         let name = Path::new(path).file_name().unwrap().to_string_lossy().to_ascii_lowercase();
@@ -71,7 +87,7 @@ fn main() -> std::io::Result<()> {
         for run in LcmsRun::open(Path::new(path))? {
             let pol = run.polarity;
             let (f, _) = find_features(&run, &FeatureParams::new());
-            let res: Vec<Option<(Option<usize>, usize, bool)>> = f
+            let res: Vec<Option<FeatureResult>> = f
                 .par_iter()
                 .filter(|x| !x.ms2.is_empty())
                 .map(|x| {
@@ -102,53 +118,105 @@ fn main() -> std::io::Result<()> {
                     for v in z.iter_mut() {
                         *v /= k as f32;
                     }
-                    let ranked = cands.rank(neutral, ppm, &z);
                     let present = truth.iter().any(|t| cand_keys.contains(*t));
-                    let rank = ranked.iter().position(|(i, _)| cands.get(*i).inchikey.get(..14).is_some_and(|k| truth.iter().any(|t| *t == k)));
-                    Some((rank.map(|r| r + 1), ranked.len(), present))
+                    let mut out = [(None, 0f32, 0usize); 3];
+                    let formulas: HashSet<&str> = truth.iter().filter_map(|t| formula_of.get(*t).map(|s| s.as_str())).collect();
+                    for (m, w) in [&none, &weights, &weights].into_iter().enumerate() {
+                        let mut ranked = cands.rank_with(neutral, ppm, &z, model.score_scale, w);
+                        if m == 2 {
+                            ranked.retain(|r| formulas.contains(cands.get(r.index).formula));
+                            if let Some(top) = ranked.first().map(|r| r.total as f64) {
+                                let sum: f64 = ranked.iter().map(|r| (r.total as f64 - top).exp()).sum();
+                                for r in &mut ranked {
+                                    r.probability = ((r.total as f64 - top).exp() / sum) as f32;
+                                }
+                            }
+                        }
+                        let rank = ranked.iter().position(|r| cands.get(r.index).inchikey.get(..14).is_some_and(|k| truth.iter().any(|t| *t == k)));
+                        out[m] = (rank.map(|r| r + 1), ranked.first().map_or(0.0, |r| r.probability), ranked.len());
+                    }
+                    Some((out, present))
                 })
                 .collect();
-            for (rank, nc, present) in res.into_iter().flatten() {
+            for (out, present) in res.into_iter().flatten() {
                 if !present {
                     n_true_absent += 1;
                     continue;
                 }
-                results.push((rank, nc, pol));
+                for m in 0..3 {
+                    results[m].push((out[m].0, out[m].2, pol, out[m].1));
+                }
             }
-            eprintln!("{name} polarity {pol}: {} features at mix masses with MS2 so far", results.len());
+            eprintln!("{name} polarity {pol}: {} features at mix masses with MS2 so far", results[0].len());
         }
     }
-    println!("features at mix masses with MS2 and the true compound among the candidates: {} ({} without it)", results.len(), n_true_absent);
-    println!("\n| polarity | candidates | n | top-1 % | top-5 % | top-10 % | median rank | median candidates | random top-1 % |");
-    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
-    for pol in [1i8, -1, 0] {
-        for (label, lo) in [("all", 1usize), (">= 2", 2), (">= 10", 10)] {
-            let v: Vec<&(Option<usize>, usize, i8)> = results.iter().filter(|r| (pol == 0 || r.2 == pol) && r.1 >= lo).collect();
-            if v.is_empty() {
-                continue;
+    println!("features at mix masses with MS2 and the true compound among the candidates: {} ({} without it)", results[0].len(), n_true_absent);
+    for (m, results) in results.iter().enumerate() {
+        println!(
+            "\n### {}\n",
+            ["fingerprint only", "fingerprint and prior", "fingerprint and prior, true formula only (oracle)"][m]
+        );
+        println!("| polarity | candidates | n | top-1 % | top-5 % | top-10 % | median rank | median candidates | random top-1 % |");
+        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+        for pol in [1i8, -1, 0] {
+            for (label, lo) in [("all", 1usize), (">= 2", 2), (">= 10", 10)] {
+                let v: Vec<&Outcome> = results.iter().filter(|r| (pol == 0 || r.2 == pol) && r.1 >= lo).collect();
+                if v.is_empty() {
+                    continue;
+                }
+                let n = v.len() as f64;
+                let top = |k: usize| 100.0 * v.iter().filter(|r| r.0.is_some_and(|x| x <= k)).count() as f64 / n;
+                let mut ranks: Vec<usize> = v.iter().map(|r| r.0.unwrap_or(usize::MAX)).collect();
+                ranks.sort_unstable();
+                let mut nc: Vec<usize> = v.iter().map(|r| r.1).collect();
+                nc.sort_unstable();
+                let rnd = 100.0 * v.iter().map(|r| 1.0 / r.1 as f64).sum::<f64>() / n;
+                println!(
+                    "| {} | {label} | {} | {:.1} | {:.1} | {:.1} | {} | {} | {:.1} |",
+                    match pol {
+                        1 => "+",
+                        -1 => "-",
+                        _ => "both",
+                    },
+                    v.len(),
+                    top(1),
+                    top(5),
+                    top(10),
+                    ranks[ranks.len() / 2],
+                    nc[nc.len() / 2],
+                    rnd
+                );
             }
-            let n = v.len() as f64;
-            let top = |k: usize| 100.0 * v.iter().filter(|r| r.0.is_some_and(|x| x <= k)).count() as f64 / n;
-            let mut ranks: Vec<usize> = v.iter().map(|r| r.0.unwrap_or(usize::MAX)).collect();
-            ranks.sort_unstable();
-            let mut nc: Vec<usize> = v.iter().map(|r| r.1).collect();
-            nc.sort_unstable();
-            let rnd = 100.0 * v.iter().map(|r| 1.0 / r.1 as f64).sum::<f64>() / n;
-            println!(
-                "| {} | {label} | {} | {:.1} | {:.1} | {:.1} | {} | {} | {:.1} |",
-                match pol {
-                    1 => "+",
-                    -1 => "-",
-                    _ => "both",
-                },
-                v.len(),
-                top(1),
-                top(5),
-                top(10),
-                ranks[ranks.len() / 2],
-                nc[nc.len() / 2],
-                rnd
-            );
+        }
+        // calibration of the top-1 probability, and acceptance by estimated FDR
+        let mut v: Vec<(f32, bool)> = results.iter().map(|r| (r.3, r.0 == Some(1))).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("\n| P(top-1) | n | mean P | observed top-1 |\n|---|---:|---:|---:|");
+        for (lo, hi) in [(0.0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 0.95), (0.95, 1.01)] {
+            let b: Vec<&(f32, bool)> = v.iter().filter(|x| x.0 >= lo && x.0 < hi).collect();
+            if !b.is_empty() {
+                let n = b.len() as f64;
+                println!(
+                    "| {lo:.2}-{:.2} | {} | {:.3} | {:.3} |",
+                    hi.min(1.0),
+                    b.len(),
+                    b.iter().map(|x| x.0 as f64).sum::<f64>() / n,
+                    b.iter().filter(|x| x.1).count() as f64 / n
+                );
+            }
+        }
+        let mut est = 0.0;
+        let mut wrong = 0;
+        let mut rows = Vec::new();
+        for (k, x) in v.iter().enumerate() {
+            est += 1.0 - x.0 as f64;
+            wrong += usize::from(!x.1);
+            rows.push((est / (k + 1) as f64, wrong as f64 / (k + 1) as f64));
+        }
+        for t in [0.05, 0.1, 0.2, 0.3] {
+            if let Some(k) = rows.iter().rposition(|r| r.0 <= t) {
+                println!("estimated FDR <= {t}: {} accepted ({:.1}%), observed FDR {:.3}", k + 1, 100.0 * (k + 1) as f64 / v.len() as f64, rows[k].1);
+            }
         }
     }
     Ok(())

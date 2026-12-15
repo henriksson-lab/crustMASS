@@ -7,7 +7,11 @@
 //! structures within a mass window are ranked by the log-likelihood of
 //! their fingerprint `b` under independent bits, `sum_j b_j z_j -
 //! softplus(z_j)`; for one query the softplus sum is constant, so the score
-//! is `b . z`.
+//! is `b . z`. A ranker fitted on validation spectra adds a candidate
+//! prior: the total is `score_scale * (b . z) + prior . w`, with prior
+//! features stored per candidate (literature counts, database membership)
+//! and `score_scale` and `w` stored in the model. The softmax of the totals
+//! over the candidates in the mass window is the probability of each.
 //!
 //! Two files, both written by the Python tool and read here without a
 //! chemistry toolkit:
@@ -19,14 +23,16 @@
 //!   header with `section <name> <offset> <bytes>` lines; sections `mass`
 //!   (f64, ascending neutral monoisotopic mass), `fp` (packed bits,
 //!   `fp_bytes` per structure, numpy `packbits` order), `offsets` (u64,
-//!   5 per structure + 1) and `strings` (InChIKey, name, SMILES, formula,
-//!   sources).
+//!   5 per structure + 1), `strings` (InChIKey, name, SMILES, formula,
+//!   sources) and optionally `prior` (f32 per structure and feature named
+//!   in `prior_features`).
 //!
 //! The network: an embedding bag over binned fragments (0.05 Da up to
 //! 1500) and neutral losses (precursor minus fragment, up to 500 Da),
 //! weighted by the square root of relative intensity; adduct, instrument
-//! class and polarity embeddings; LayerNorm, two GELU layers of 1024, and a
-//! linear output layer.
+//! class and polarity embeddings, and optionally a precursor m/z embedding
+//! (`mass_bin` wide bins); LayerNorm, two GELU layers of 1024, and a linear
+//! output layer.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -52,6 +58,12 @@ pub struct Model {
     frag_bin: f64,
     pub n_bits: usize,
     adducts: Vec<String>,
+    /// Precursor mass bin width of the mass embedding, if the model has one.
+    mass_bin: Option<f64>,
+    /// Ranker fitted on validation spectra: total score =
+    /// `score_scale * (b . z) + prior . prior_weights` (`tools/structure_model.py evaluate`).
+    pub score_scale: f32,
+    pub prior_weights: Vec<(String, f32)>,
     t: HashMap<String, Tensor>,
 }
 
@@ -101,6 +113,9 @@ impl Model {
         let (mut n_frag, mut n_loss, mut frag_bin) = (0, 0, 0.0);
         let mut adducts = Vec::new();
         let mut t = HashMap::new();
+        let mut mass_bin = None;
+        let mut score_scale = 1.0;
+        let mut prior_weights = Vec::new();
         for line in head.lines() {
             let (k, v) = line.split_once(' ').unwrap_or((line, ""));
             match k {
@@ -108,6 +123,12 @@ impl Model {
                 "n_loss" => n_loss = v.parse().map_err(|_| bad("n_loss"))?,
                 "frag_bin" => frag_bin = v.parse().map_err(|_| bad("frag_bin"))?,
                 "adducts" => adducts = v.split(' ').map(|s| s.to_string()).collect(),
+                "mass_bin" => mass_bin = Some(v.parse().map_err(|_| bad("mass_bin"))?),
+                "score_scale" => score_scale = v.parse().map_err(|_| bad("score_scale"))?,
+                "prior_weight" => {
+                    let (n, w) = v.split_once(' ').ok_or_else(|| bad("prior_weight"))?;
+                    prior_weights.push((n.to_string(), w.parse().map_err(|_| bad("prior_weight"))?));
+                }
                 "tensor" => {
                     let (name, shape) = v.split_once(' ').ok_or_else(|| bad("tensor line"))?;
                     let shape: Vec<usize> = if shape.is_empty() {
@@ -133,7 +154,10 @@ impl Model {
         if t["peaks.weight"].shape[0] != n_frag + n_loss {
             return Err(bad("embedding size does not match the bins"));
         }
-        Ok(Self { n_frag, n_loss, frag_bin, n_bits, adducts, t })
+        if mass_bin.is_some() != t.contains_key("mass.weight") {
+            return Err(bad("mass_bin and the mass embedding must come together"));
+        }
+        Ok(Self { n_frag, n_loss, frag_bin, n_bits, adducts, mass_bin, score_scale, prior_weights, t })
     }
 
     /// Fingerprint logits for a cleaned spectrum (see
@@ -177,6 +201,10 @@ impl Model {
         x.extend(row("adduct.weight", a));
         x.extend(row("inst.weight", instrument as usize));
         x.extend(row("pol.weight", usize::from(polarity > 0)));
+        if let Some(b) = self.mass_bin {
+            let n = self.t["mass.weight"].shape[0];
+            x.extend(row("mass.weight", ((precursor_mz / b).max(0.0) as usize).min(n - 1)));
+        }
         // LayerNorm (eps 1e-5, as torch)
         let n = x.len() as f32;
         let mean = x.iter().sum::<f32>() / n;
@@ -218,6 +246,20 @@ pub struct Candidates {
     fp: (usize, usize),
     offsets: (usize, usize),
     strings: (usize, usize),
+    /// Prior features per candidate (f32, `prior_names.len()` each).
+    prior: Option<(usize, usize)>,
+    pub prior_names: Vec<String>,
+}
+
+/// A ranked candidate: fingerprint score `b . z`, prior term, total, and
+/// probability (softmax of the totals over the candidates in the window).
+#[derive(Debug, Clone, Copy)]
+pub struct Ranked {
+    pub index: usize,
+    pub fingerprint: f32,
+    pub prior: f32,
+    pub total: f32,
+    pub probability: f32,
 }
 
 /// One candidate structure.
@@ -267,8 +309,15 @@ impl Candidates {
             fp: sec("fp")?,
             offsets: sec("offsets")?,
             strings: sec("strings")?,
+            prior: secs.get("prior").copied(),
+            prior_names: kv.get("prior_features").map(|v| v.split(' ').map(|s| s.to_string()).collect()).unwrap_or_default(),
             map,
         };
+        if let Some(p) = c.prior {
+            if p.1 != 4 * c.n * c.prior_names.len() || p.0 % 4 != 0 {
+                return Err(bad("prior section does not match prior_features"));
+            }
+        }
         if c.masses().len() != c.n || c.fp.1 != c.n * c.fp_bytes || c.offsets.1 != 8 * (c.n * 5 + 1) {
             return Err(bad("candidate sections do not match"));
         }
@@ -327,11 +376,49 @@ impl Candidates {
         s
     }
 
-    /// Candidates within `ppm` of `neutral_mass`, best first: (index, score).
+    /// Prior features of candidate `i` (empty without a prior section).
+    pub fn prior_features(&self, i: usize) -> &[f32] {
+        match self.prior {
+            Some((off, len)) => {
+                let all: &[f32] = bytemuck::cast_slice(&self.map[off..off + len]);
+                let k = self.prior_names.len();
+                &all[i * k..(i + 1) * k]
+            }
+            None => &[],
+        }
+    }
+
+    /// Weights for this file's prior features, matched by name (missing
+    /// names weigh 0).
+    pub fn prior_weights(&self, named: &[(String, f32)]) -> Vec<f32> {
+        self.prior_names.iter().map(|n| named.iter().find(|(m, _)| m == n).map_or(0.0, |x| x.1)).collect()
+    }
+
+    /// Candidates within `ppm` of `neutral_mass`, best first.
     pub fn rank(&self, neutral_mass: f64, ppm: f64, z: &[f32]) -> Vec<(usize, f32)> {
+        self.rank_with(neutral_mass, ppm, z, 1.0, &[]).into_iter().map(|r| (r.index, r.fingerprint)).collect()
+    }
+
+    /// Candidates within `ppm` of `neutral_mass`, ranked by `scale * (b .
+    /// z) + prior . weights`, best first, with the softmax probability of
+    /// each over the candidates.
+    pub fn rank_with(&self, neutral_mass: f64, ppm: f64, z: &[f32], scale: f32, weights: &[f32]) -> Vec<Ranked> {
         let tol = neutral_mass * ppm * 1e-6;
-        let mut v: Vec<(usize, f32)> = self.in_mass_range(neutral_mass - tol, neutral_mass + tol).map(|i| (i, self.score(i, z))).collect();
-        v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut v: Vec<Ranked> = self
+            .in_mass_range(neutral_mass - tol, neutral_mass + tol)
+            .map(|i| {
+                let fingerprint = self.score(i, z);
+                let prior: f32 = self.prior_features(i).iter().zip(weights).map(|(f, w)| f * w).sum();
+                Ranked { index: i, fingerprint, prior, total: scale * fingerprint + prior, probability: 0.0 }
+            })
+            .collect();
+        v.sort_by(|a, b| b.total.total_cmp(&a.total).then(a.index.cmp(&b.index)));
+        if let Some(top) = v.first().map(|r| r.total as f64) {
+            let sum: f64 = v.iter().map(|r| (r.total as f64 - top).exp()).sum();
+            for r in &mut v {
+                r.probability = ((r.total as f64 - top).exp() / sum) as f32;
+            }
+        }
         v
     }
 }
@@ -384,7 +471,7 @@ mod tests {
     use super::*;
 
     /// A candidate file in the layout `structure_model.py candidates` writes.
-    fn write_candidates(path: &Path, rows: &[(&str, f64, &[usize])], n_bits: usize) {
+    fn write_candidates(path: &Path, rows: &[(&str, f64, &[usize])], n_bits: usize, prior: Option<&[f32]>) {
         let fp_bytes = n_bits.div_ceil(8);
         let mass: Vec<u8> = rows.iter().flat_map(|r| r.1.to_le_bytes()).collect();
         let mut fp = vec![0u8; rows.len() * fp_bytes];
@@ -402,9 +489,15 @@ mod tests {
             }
         }
         let offs: Vec<u8> = offs.iter().flat_map(|o| o.to_le_bytes()).collect();
-        let secs = [("mass", mass), ("fp", fp), ("offsets", offs), ("strings", strings)];
+        let mut secs = vec![("mass", mass), ("fp", fp), ("offsets", offs), ("strings", strings)];
+        if let Some(p) = prior {
+            secs.push(("prior", p.iter().flat_map(|v| v.to_le_bytes()).collect()));
+        }
         let shift = 1024;
         let mut head = format!("format massmetab-candidates 1\nn {}\nn_bits {n_bits}\nfp_bytes {fp_bytes}\n", rows.len());
+        if prior.is_some() {
+            head += "prior_features log_pubmed in_coconut\n";
+        }
         let mut off = 0usize;
         for (name, b) in &secs {
             off = off.div_ceil(64) * 64;
@@ -429,7 +522,7 @@ mod tests {
         let path = dir.join("c.mscand");
         let rows: [(&str, f64, &[usize]); 4] =
             [("A", 100.0, &[0, 3]), ("B", 200.0, &[1, 9]), ("C", 200.0004, &[0, 9, 10]), ("D", 300.0, &[1])];
-        write_candidates(&path, &rows, 11);
+        write_candidates(&path, &rows, 11, None);
         let c = Candidates::open(&path).unwrap();
         assert_eq!(c.len(), 4);
         assert_eq!(c.get(2).inchikey, "C");
@@ -442,6 +535,33 @@ mod tests {
         let r = c.rank(200.0002, 5.0, &z);
         assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2, 1]);
         assert!(c.rank(150.0, 5.0, &z).is_empty());
+        assert!(c.prior_features(0).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prior_reorders_and_probabilities_sum_to_one() {
+        let dir = std::env::temp_dir().join(format!("mscand-prior-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.mscand");
+        let rows: [(&str, f64, &[usize]); 2] = [("B", 200.0, &[1, 9]), ("C", 200.0004, &[0, 9, 10])];
+        // log_pubmed, in_coconut per candidate
+        write_candidates(&path, &rows, 11, Some(&[5.0, 0.0, 0.0, 1.0]));
+        let c = Candidates::open(&path).unwrap();
+        assert_eq!(c.prior_features(1), &[0.0, 1.0]);
+        let w = c.prior_weights(&[("in_coconut".into(), -1.0), ("log_pubmed".into(), 0.5), ("unknown".into(), 9.0)]);
+        assert_eq!(w, vec![0.5, -1.0]);
+        let z = [1.0, -1.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.5];
+        // fingerprint alone: C (3.5) over B (1.0)
+        let r = c.rank_with(200.0002, 5.0, &z, 1.0, &[0.0, 0.0]);
+        assert_eq!(r[0].index, 1);
+        // with the prior: B 1.0 + 2.5 = 3.5, C 3.5 - 1 = 2.5
+        let r = c.rank_with(200.0002, 5.0, &z, 1.0, &w);
+        assert_eq!(r[0].index, 0);
+        assert!((r[0].total - 3.5).abs() < 1e-6 && (r[1].total - 2.5).abs() < 1e-6);
+        let p: f32 = r.iter().map(|x| x.probability).sum();
+        assert!((p - 1.0).abs() < 1e-6);
+        assert!((r[0].probability - 1.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-6);
         std::fs::remove_dir_all(&dir).ok();
     }
 

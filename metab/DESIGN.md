@@ -102,19 +102,23 @@ other restricted tools are used through their papers only.
     with the true ion given), and 68% top-1 on MassBank spectra from MS2.
 
 12. **Structure candidates** (`structure.rs`, `massmetab structures`,
-    `tools/structure_model.py`): a network trained on the curated open
-    library predicts a 2215-bit fingerprint (Morgan plus MACCS) from MS2.
-    Candidates from open structure databases (PubChemLite, ChEBI, COCONUT
-    and the library's own structures, 1.13 M in all, memory-mapped) are
-    ranked by fingerprint log-likelihood. The forward pass is in plain
-    Rust. On ENTACT compounds held out from training: 31% top-1 and 74%
-    top-10 among a median of 44 candidates (`STRUCTURE.md`).
+    `tools/structure_model.py`, `tools/candidate_sources.py`): a network
+    trained on the curated open library predicts a 2215-bit fingerprint
+    (Morgan plus MACCS) from MS2. Candidates from open structure databases
+    (PubChemLite, ChEBI, COCONUT and the library's own structures, 1.13 M
+    in all, memory-mapped) are ranked by fingerprint log-likelihood plus a
+    literature and database prior, fitted on validation spectra by
+    conditional logit. The softmax gives a probability for each candidate,
+    and from it an estimated FDR per feature. The forward pass is in plain
+    Rust. On ENTACT compounds held out from training: 64% top-1 and 95%
+    top-10 among a median of 44 candidates (32% and 72% without the
+    prior), with conservative probabilities (`STRUCTURE.md`).
 
 ## Next
 
-- Structures: calibrated confidence (decoys over candidates), candidate
-  priors, combining with the formula score, fragment subformulas as model
-  input (`STRUCTURE.md`).
+- Structures: fragment subformulas as model input; formula score with
+  halogens as a ranking term; calibration when the answer is not a
+  candidate (`STRUCTURE.md`).
 
 - FDR: model isomer confusion (structure-level FDR); q-values per
   consensus feature after alignment (`FDR.md`).
