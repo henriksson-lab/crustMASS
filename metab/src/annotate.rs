@@ -108,6 +108,14 @@ pub struct Match {
     pub q_value: f64,
     /// Best decoy similarity of the feature (NaN without decoys or hit).
     pub decoy_similarity: f32,
+    /// Best similarity, for the same feature, of a library entry of another
+    /// structure (first InChIKey block, else name) than this hit's; NaN when
+    /// no other structure scores above the thresholds. A small margin
+    /// `similarity - next_structure_similarity` means the spectrum does not
+    /// tell the two apart (often isomers).
+    pub next_structure_similarity: f32,
+    /// Distinct structures among the feature's target hits.
+    pub n_structures: u16,
 }
 
 /// Library metadata of one entry, as reported with hits.
@@ -348,6 +356,28 @@ pub fn search_features<L: EntryMeta + ?Sized, I: SpectrumSearch + ?Sized>(
                 }
             }
             best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            // structures of all target hits, best first, for the ambiguity columns
+            let keys: Vec<String> = best
+                .iter()
+                .map(|b| {
+                    let m = library.meta(idx.entry(b.0));
+                    compound_key(m.inchikey, m.name)
+                })
+                .collect();
+            let n_structures = {
+                let mut k: Vec<&String> = keys.iter().collect();
+                k.sort();
+                k.dedup();
+                k.len().min(u16::MAX as usize) as u16
+            };
+            let next_structure: Vec<f32> = (0..best.len().min(p.top))
+                .map(|r| {
+                    // unknown structures (empty key) count as different
+                    (0..best.len())
+                        .find(|&j| j != r && (keys[j] != keys[r] || keys[r].is_empty()))
+                        .map_or(f32::NAN, |j| best[j].1)
+                })
+                .collect();
             best.truncate(p.top);
             let scores = QueryScores {
                 target: best.first().map_or(f32::NEG_INFINITY, |b| b.1),
@@ -369,6 +399,8 @@ pub fn search_features<L: EntryMeta + ?Sized, I: SpectrumSearch + ?Sized>(
                         rank: r + 1,
                         q_value: f64::NAN,
                         decoy_similarity: if decoy > f32::NEG_INFINITY { decoy } else { f32::NAN },
+                        next_structure_similarity: next_structure[r],
+                        n_structures,
                     }
                 })
                 .collect();
@@ -396,7 +428,7 @@ pub fn assign_q_values(hits: &mut [FeatureHits], fdr: FdrMethod) -> QValues {
 pub fn write_header(w: &mut impl Write) -> io::Result<()> {
     writeln!(
         w,
-        "run\tfeature_id\tpolarity\tmz\trt\tscan_rt\trank\tsimilarity\tmatched_peaks\tprecursor_ppm\tq_value\tdecoy_similarity\tlibrary_id\tname\tadduct\tformula\tinchikey\tlibrary_precursor_mz\tinstrument_type\tlicence"
+        "run\tfeature_id\tpolarity\tmz\trt\tscan_rt\trank\tsimilarity\tmatched_peaks\tprecursor_ppm\tq_value\tdecoy_similarity\tlibrary_id\tname\tadduct\tformula\tinchikey\tlibrary_precursor_mz\tinstrument_type\tlicence\tnext_structure_similarity\tn_structures"
     )
 }
 
@@ -411,7 +443,7 @@ pub fn write_rows<L: EntryMeta + ?Sized>(w: &mut impl Write, matches: &[Match], 
         let e = library.meta(m.entry);
         writeln!(
             w,
-            "{}\t{}\t{}\t{:.5}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{:.5}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             t(label),
             first_id + m.feature,
             run.polarity,
@@ -432,6 +464,8 @@ pub fn write_rows<L: EntryMeta + ?Sized>(w: &mut impl Write, matches: &[Match], 
             e.precursor_mz.map_or(String::new(), |x| format!("{x:.5}")),
             t(e.instrument_type),
             t(e.licence),
+            num(m.next_structure_similarity as f64, 4),
+            m.n_structures,
         )?;
     }
     Ok(())
@@ -538,6 +572,8 @@ mod tests {
             rank: 1,
             q_value: f64::NAN,
             decoy_similarity: f32::NAN,
+            next_structure_similarity: f32::NAN,
+            n_structures: 1,
         };
         let fh = |t: f32, d: f32| FeatureHits {
             feature: 0,

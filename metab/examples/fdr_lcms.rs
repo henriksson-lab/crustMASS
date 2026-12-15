@@ -332,6 +332,42 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
+    // structural ambiguity of accepted hits: naive decoys, concatenated, pooled
+    {
+        let mut v: Vec<FeatureHits> = Vec::new();
+        let mut owner = Vec::new();
+        for (ri, r) in runs.iter().enumerate() {
+            v.extend(r.hits[0].iter().cloned());
+            owner.extend(std::iter::repeat_n(ri, r.hits[0].len()));
+        }
+        assign_q_values(&mut v, FdrMethod::Concatenated);
+        println!("\nStructural ambiguity of accepted rank-1 hits (naive decoys, concatenated, pooled): margin = similarity - best similarity of another structure\n");
+        println!("| features | q <= | stratum | accepted | correct | FDP upper | FDP lower | FDP formula, upper |");
+        println!("|---|---:|---|---:|---:|---:|---:|---:|");
+        type Stratum = (&'static str, fn(&massrust_metab::annotate::Match) -> bool);
+        let strata: [Stratum; 4] = [
+            ("one structure", |m| m.next_structure_similarity.is_nan()),
+            ("margin >= 0.2", |m| m.similarity - m.next_structure_similarity >= 0.2),
+            ("margin 0.05-0.2", |m| {
+                let d = m.similarity - m.next_structure_similarity;
+                (0.05..0.2).contains(&d)
+            }),
+            ("margin < 0.05", |m| m.similarity - m.next_structure_similarity < 0.05),
+        ];
+        for (sname, sub) in [("all", false), ("mix mass", true)] {
+            for a in [0.01, 0.05] {
+                for (label, pred) in strata {
+                    let mut t = Tally::default();
+                    let mut found = HashSet::new();
+                    for (ri, h) in owner.iter().zip(&v) {
+                        let hit = h.matches.first().filter(|m| m.q_value <= a && (!sub || runs[*ri].mix_mass[h.feature]) && pred(m));
+                        tally(hit.map(|m| (*ri, m)), &mut t, &mut found);
+                    }
+                    println!("| {sname} | {a:.2} | {label} | {} | {} | {} | {} | {} |", t.acc, t.correct, t.upper(), t.lower(), t.formula_fdp());
+                }
+            }
+        }
+    }
     println!("\nFixed similarity thresholds, rank-1 hits\n");
     println!("| features | threshold | accepted | correct | FDP upper | FDP lower | FDP formula, upper | mix compounds found |");
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");

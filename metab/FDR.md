@@ -293,6 +293,37 @@ Reading:
   q <= 0.01. The library's coverage of the mixes (52%) limits recall as
   much as the search does.
 
+### Structural ambiguity
+
+Each hit carries `next_structure_similarity` (the best similarity, for the
+same feature, of a library entry of another structure) and `n_structures`
+(distinct structures among the feature's hits above the threshold). The
+margin `similarity - next_structure_similarity` measures whether the
+spectrum tells the structures apart.
+
+Naive decoys, concatenated, pooled, MassBank library, rank-1 hits at
+mix-compound masses:
+
+| q <= | stratum | accepted | correct | FDP upper | FDP lower | FDP formula |
+|---:|---|---:|---:|---:|---:|---:|
+| 0.01 | one structure hits | 663 | 644 | 0.029 | 0.023 | 0.000 |
+| 0.01 | margin >= 0.2 | 289 | 272 | 0.059 | 0.032 | 0.000 |
+| 0.01 | margin 0.05-0.2 | 135 | 100 | 0.259 | 0.153 | 0.000 |
+| 0.01 | margin < 0.05 | 73 | 41 | 0.438 | 0.212 | 0.000 |
+| 0.05 | one structure hits | 777 | 748 | 0.037 | 0.027 | 0.001 |
+| 0.05 | margin >= 0.2 | 334 | 301 | 0.099 | 0.056 | 0.006 |
+| 0.05 | margin 0.05-0.2 | 181 | 125 | 0.309 | 0.183 | 0.000 |
+| 0.05 | margin < 0.05 | 109 | 59 | 0.459 | 0.263 | 0.018 |
+
+The decoy q-value controls chance matches; the margin flags isomer
+confusion, which decoys cannot see. At q <= 0.01, keeping hits with one
+structure or a margin of at least 0.2 accepts 952 hits at about 4%
+structure-level FDP (upper bound), instead of 1,160 at 9%. It keeps 916 of
+the 1,057 correct hits. Below a margin of 0.05 the structure is close to a
+coin toss, while the formula stays right. A wrong hit with one structure
+remains possible when the true compound is not in the library and a single
+isomer is: about 3% here. Full tables, also over all features: `fdr_lcms`.
+
 ### Combined open library
 
 The same benchmark against the combined MassBank + GNPS + MoNA library
@@ -316,7 +347,10 @@ available to match.
 
 ## Open problems
 
-- Structure-level FDR. Decoys do not model isomer confusion. Options:
+- Structure-level FDR. Decoys do not model isomer confusion. The margin
+  to the next structure (above) separates confident from ambiguous
+  structures, but is not yet turned into a calibrated structure-level
+  q-value. Options:
   - report q-values with an explicit formula-level meaning;
   - flag hits where a different structure with the same formula scores
     within some margin of the best hit (isomer-ambiguous);
