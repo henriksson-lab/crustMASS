@@ -208,6 +208,20 @@ pub struct Cell {
     pub height: f32,
     /// Retention time in the run's own time scale.
     pub rt: f32,
+    /// Height over the run's noise level (`traces::noise_level`); for a
+    /// detected feature its peak S/N.
+    pub snr: f32,
+}
+
+/// A gap-filled cell whose apex is below this many times the run's noise
+/// level holds no peak: its area is noise (`detected` -1 in the matrix).
+pub const FILL_MIN_SNR: f32 = 3.0;
+
+impl Cell {
+    /// Gap-filled with an apex at noise level.
+    pub fn is_noise(&self) -> bool {
+        self.feature.is_none() && self.snr < FILL_MIN_SNR
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -327,7 +341,13 @@ pub fn cluster(runs: &[Vec<Feature>], warps: &[Warp], p: &AlignParams) -> Vec<Co
             if f.charge > 0 {
                 charges.push(f.charge);
             }
-            cells[it.run] = Some(Cell { feature: Some(it.idx), area: f.mono.area, height: f.mono.height, rt: f.rt() });
+            cells[it.run] = Some(Cell {
+                feature: Some(it.idx),
+                area: f.mono.area,
+                height: f.mono.height,
+                rt: f.rt(),
+                snr: f.mono.snr,
+            });
         }
         charges.sort_unstable();
         out.push(Consensus {
@@ -445,9 +465,12 @@ pub fn integrate(ms1: &Ms1, mz: f64, ppm: f64, t0: f32, t1: f32) -> (f32, f32, f
     (area, height, apex)
 }
 
-/// Fill the missing cells from the runs' MS1 data.
-pub fn gap_fill(cons: &mut [Consensus], ms1: &[&Ms1], warps: &[Warp], ppm: f64) {
+/// Fill the missing cells from the runs' MS1 data. Each filled cell gets
+/// its apex height over the run's noise level ([`Cell::snr`]). Returns the
+/// number of cells filled and of those at noise level.
+pub fn gap_fill(cons: &mut [Consensus], ms1: &[&Ms1], warps: &[Warp], ppm: f64) -> (usize, usize) {
     use rayon::prelude::*;
+    let noise: Vec<f32> = ms1.par_iter().map(|m| crate::traces::noise_level(m)).collect();
     cons.par_iter_mut().for_each(|c| {
         for (r, cell) in c.cells.iter_mut().enumerate() {
             if cell.is_some() {
@@ -455,13 +478,19 @@ pub fn gap_fill(cons: &mut [Consensus], ms1: &[&Ms1], warps: &[Warp], ppm: f64) 
             }
             let (t0, t1) = (warps[r].invert(c.rt_start), warps[r].invert(c.rt_end));
             let (area, height, apex) = integrate(ms1[r], c.mz, ppm, t0, t1);
-            *cell = Some(Cell { feature: None, area, height, rt: apex });
+            let snr = if noise[r] > 0.0 { height / noise[r] } else { 0.0 };
+            *cell = Some(Cell { feature: None, area, height, rt: apex, snr });
         }
     });
+    let filled = cons.iter().flat_map(|c| c.cells.iter()).flatten().filter(|x| x.feature.is_none());
+    let (n, n_noise) = filled.fold((0, 0), |(n, k), x| (n + 1, k + usize::from(x.is_noise())));
+    (n, n_noise)
 }
 
 /// Write the consensus features as a table: one row per consensus, then
-/// per run the area, and a detected (1) / gap-filled (0) flag block.
+/// per run the area, and a flag block: 1 detected, 0 gap-filled, -1
+/// gap-filled with the apex at noise level (below [`FILL_MIN_SNR`] times
+/// the run's noise: no peak; the area is an upper bound).
 pub fn write_matrix(w: &mut impl std::io::Write, cons: &[Consensus], names: &[String], polarity: i8, first_id: usize, header: bool) -> std::io::Result<()> {
     if header {
         write!(w, "consensus_id\tpolarity\tmz\trt\trt_start\trt_end\tcharge\tn_detected")?;
@@ -482,7 +511,12 @@ pub fn write_matrix(w: &mut impl std::io::Write, cons: &[Consensus], names: &[St
             }
         }
         for cell in &c.cells {
-            write!(w, "\t{}", u8::from(cell.is_some_and(|x| x.feature.is_some())))?;
+            let flag = match cell {
+                Some(x) if x.feature.is_some() => 1,
+                Some(x) if x.is_noise() => -1,
+                _ => 0,
+            };
+            write!(w, "\t{flag}")?;
         }
         writeln!(w)?;
     }
@@ -568,11 +602,47 @@ mod tests {
             (0..100).map(|i| (150.0 + i as f32, vec![(400.0001, (1e5 - 1e4 * (150.0 + i as f32 - 200.0).abs()).max(0.0))])).collect();
         let rb = LcmsRun::from_ms1(scans);
         let ra = LcmsRun::from_ms1(vec![(0.0, vec![])]);
-        gap_fill(&mut c, &[&ra.ms1, &rb.ms1], &w, 10.0);
+        let (n_filled, _) = gap_fill(&mut c, &[&ra.ms1, &rb.ms1], &w, 10.0);
+        assert!(n_filled > 0);
         let cell = c[1].cells[1].unwrap();
         assert!(cell.feature.is_none());
         assert!((cell.height - 1e5).abs() < 1.0);
         // window 195..205 s of a triangle 190..210 s
         assert!((cell.area - 7.5e5).abs() < 1e3, "{}", cell.area);
+    }
+
+    #[test]
+    fn fills_at_noise_level_are_flagged() {
+        // noise centroids of intensity 100 everywhere; a peak at 400 (1e5)
+        // and only noise-level signal (150) at 500
+        let scans: Vec<(f32, Vec<(f64, f32)>)> = (0..100)
+            .map(|i| {
+                let t = 150.0 + i as f32;
+                let mut v: Vec<(f64, f32)> = (0..50).map(|k| (100.0 + 17.3 * k as f64, 100.0)).collect();
+                v.push((400.0001, (1e5 - 1e4 * (t - 200.0).abs()).max(100.0)));
+                v.push((500.0002, 150.0));
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                (t, v)
+            })
+            .collect();
+        let run = LcmsRun::from_ms1(scans);
+        let cons = |mz: f64| Consensus {
+            mz,
+            rt: 200.0,
+            rt_start: 195.0,
+            rt_end: 205.0,
+            charge: 1,
+            cells: vec![None],
+        };
+        let mut c = vec![cons(400.0), cons(500.0)];
+        let (n, n_noise) = gap_fill(&mut c, &[&run.ms1], &[Warp::identity()], 10.0);
+        assert_eq!((n, n_noise), (2, 1));
+        assert!(!c[0].cells[0].unwrap().is_noise());
+        assert!(c[1].cells[0].unwrap().is_noise());
+        let mut out = Vec::new();
+        write_matrix(&mut out, &c, &["r".into()], 1, 1, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let flags: Vec<&str> = text.lines().map(|l| l.rsplit('\t').next().unwrap()).collect();
+        assert_eq!(flags, ["0", "-1"]);
     }
 }

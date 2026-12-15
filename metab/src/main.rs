@@ -658,7 +658,11 @@ fn align(
             let empty = massrust_metab::run::Ms1::default();
             let ms1: Vec<&massrust_metab::run::Ms1> =
                 (0..inputs.len()).map(|k| idx.iter().find(|&&i| per[i].0 == k).map(|&i| &per[i].1.ms1).unwrap_or(&empty)).collect();
-            align::gap_fill(&mut cons, &ms1, &warps, ppm);
+            let (n, n_noise) = align::gap_fill(&mut cons, &ms1, &warps, ppm);
+            log::info!(
+                "polarity {pol}: {n} cells gap-filled, {n_noise} of them at noise level (apex below {} x noise; detected -1)",
+                align::FILL_MIN_SNR
+            );
         }
         let full = cons.iter().filter(|c| c.n_detected() == inputs.len()).count();
         log::info!("polarity {pol}: {} consensus features, {} detected in all runs", cons.len(), full);

@@ -57,7 +57,9 @@ other restricted tools are used through their papers only.
    injected (about 20 s over 10 runs on MTBLS733), and a greedy chain
    breaks there.
    Missing cells are gap-filled by integrating the raw MS1 signal over the
-   consensus window mapped back to the run's time. Output: a matrix of
+   consensus window mapped back to the run's time; a filled cell whose
+   apex is below 3x the run's noise level is flagged (-1: no peak, the
+   area is noise or below the detection limit). Output: a matrix of
    areas plus detected/filled flags.
 9. **Recalibration** (`recal.rs`, `--recal auto|none|<tsv>`, default
    auto): after feature finding, each run's m/z error is estimated from
@@ -113,7 +115,6 @@ other restricted tools are used through their papers only.
 - Compare alignment with asari's mass tracks, which avoid per-sample
   feature lists.
 - Search: use precursor charge; GNPS/MoNA CC0/CC-BY subsets.
-- Flag gap-filled cells whose signal is at noise level.
 - Benchmark MS2 annotation on a dataset with MS2 and named standards
   (MTBLS733 is MS1 only).
 - Then formula annotation and annotation FDR (ROADMAP B2, B4).

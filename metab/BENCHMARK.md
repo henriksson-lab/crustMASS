@@ -77,5 +77,18 @@ Reading:
   - Before the merge of complementary consensus features, 85% of fold
     changes were within 2x. High-concentration standards drift by about
     20 s over the runs, and the greedy clustering split them in two.
+- **Noise-level fills:** a gap-filled cell whose apex is below 3x the
+  run's noise level (the median MS1 centroid intensity) gets `-1` in its
+  `detected:` column: no peak in the window, and the area is noise or a
+  signal below the detection limit. On MTBLS733, 270,169 of the 422,533
+  filled cells (64%) are flagged. Of the standards' 7,970 cells, 7,884 are
+  detected, 46 filled with a peak and 40 flagged (13 standards). Of those
+  40:
+  - 24 have a filled area of at least 0.3x the standard's median detected
+    area. These are weak standards near the limit in every run (e.g.
+    C14H11Cl3: filled 1.7-3.1e5 against 2.5-3.1e5 detected), so the signal
+    is real but below the limit;
+  - 16 have no signal in the window: the peak is outside it, e.g. a
+    standard filled at 2e4 against 7e7 when detected.
 - **Speed:** massmetab align on the 10 runs (7.3 GB .raw) takes about
   2.5 min wall time at 3.1 GB peak memory.
