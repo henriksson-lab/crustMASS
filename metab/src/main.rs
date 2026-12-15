@@ -44,8 +44,66 @@ fn features_of(run: &mut LcmsRun, p: &FeatureParams, cal: &Calibrants) -> (Vec<m
     (f, s)
 }
 
+/// Subset of the library searched.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct LibFilterArgs {
+    /// Only spectra from these sources: massbank, gnps, mona (comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    source: Vec<String>,
+    /// Only these sub-libraries (GNPS library or MoNA library name).
+    #[arg(long, value_delimiter = ',')]
+    only_library: Vec<String>,
+    /// Leave out these sub-libraries, e.g. Enveda-180.
+    #[arg(long, value_delimiter = ',')]
+    exclude_library: Vec<String>,
+    /// Leave out share-alike (CC BY-SA) spectra.
+    #[arg(long)]
+    no_share_alike: bool,
+}
+
+impl LibFilterArgs {
+    fn filter(&self) -> massrust_metab::speclib::LibFilter {
+        massrust_metab::speclib::LibFilter {
+            sources: self.source.clone(),
+            libraries: self.only_library.clone(),
+            exclude_libraries: self.exclude_library.clone(),
+            no_share_alike: self.no_share_alike,
+        }
+    }
+}
+
+fn decoy_method(s: &str) -> std::io::Result<Option<massrust_metab::decoy::DecoyMethod>> {
+    match s {
+        "none" => Ok(None),
+        d => massrust_metab::decoy::DecoyMethod::parse(d)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown decoy method {d}"))),
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    /// Prepare a spectral library for fast identity search: spectra cleaned,
+    /// weighted and sorted by precursor m/z, with their decoys, in one file
+    /// that `search -l` memory-maps.
+    Index {
+        /// Library: MSP file, MassBank record, or MassBank-data directory.
+        library: PathBuf,
+        /// Output library file (.mslib).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Decoy spectra: none, naive, spectrum or mirror (as `search`).
+        #[arg(long, default_value = "naive")]
+        decoys: String,
+        /// Seed for the decoy spectra.
+        #[arg(long, default_value_t = 0x5EED_DEC0)]
+        decoy_seed: u64,
+        /// Unweighted entropy similarity instead of entropy-weighted.
+        #[arg(long)]
+        unweighted: bool,
+        #[command(flatten)]
+        filter: LibFilterArgs,
+    },
     /// Find features (mass traces, peaks, isotope patterns) in one run.
     Features {
         /// Thermo .raw or centroided mzML.
@@ -149,7 +207,8 @@ enum Cmd {
         /// Thermo .raw or centroided mzML files.
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
-        /// Library: MSP file, MassBank record, or MassBank-data directory.
+        /// Library: a file from `massmetab index` (fastest), an MSP file, a
+        /// MassBank record, or a MassBank-data directory.
         #[arg(short, long)]
         library: PathBuf,
         /// Output table (TSV), one row per feature and library hit.
@@ -195,6 +254,8 @@ enum Cmd {
         /// runs.
         #[arg(long)]
         per_run: bool,
+        #[command(flatten)]
+        filter: LibFilterArgs,
     },
 }
 
@@ -293,6 +354,19 @@ fn main() -> std::io::Result<()> {
                 next_id += n;
             }
         }
+        Cmd::Index { library, out, decoys, decoy_seed, unweighted, filter } => {
+            use massrust_metab::annotate::AnnotateParams;
+            let ap = AnnotateParams {
+                decoys: decoy_method(&decoys)?,
+                decoy_seed,
+                weighted: !unweighted,
+                ..Default::default()
+            };
+            let lib = load_speclib(&library, &ap, &filter.filter())?;
+            let t = Instant::now();
+            lib.write(&out)?;
+            log::info!("{}: {:.2} GB written in {:.1} s", out.display(), lib.n_bytes() as f64 / 1e9, t.elapsed().as_secs_f64());
+        }
         Cmd::Search {
             inputs,
             library,
@@ -309,14 +383,12 @@ fn main() -> std::io::Result<()> {
             max_q,
             decoy_seed,
             per_run,
+            filter,
         } => {
-            use massrust_metab::annotate::{self, AnnotateParams, LibraryIndex};
-            use massrust_metab::decoy::{DecoyMethod, FdrMethod};
+            use massrust_metab::annotate::{self, AnnotateParams, LibraryIndex, SpectrumSearch};
+            use massrust_metab::decoy::FdrMethod;
             let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
-            let decoys = match decoys.as_str() {
-                "none" => None,
-                d => Some(DecoyMethod::parse(d).ok_or_else(|| bad(format!("unknown decoy method {d}")))?),
-            };
+            let decoys = decoy_method(&decoys)?;
             let fdr = FdrMethod::parse(&fdr).ok_or_else(|| bad(format!("unknown FDR method {fdr}")))?;
             use massrust_metab::entropy::SearchMode;
             let mode = match mode.as_str() {
@@ -326,14 +398,6 @@ fn main() -> std::io::Result<()> {
                 "hybrid" => SearchMode::Hybrid,
                 m => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown search mode {m}"))),
             };
-            let t = Instant::now();
-            let lib = massrust_metab::library::Library::open(&library)?;
-            log::info!(
-                "{}: {} library spectra read in {:.1} s",
-                library.display(),
-                lib.len(),
-                t.elapsed().as_secs_f64()
-            );
             let mut fp = FeatureParams::new();
             fp.traces.ppm = ppm;
             fp.isotopes.ppm = ppm;
@@ -353,8 +417,44 @@ fn main() -> std::io::Result<()> {
                 decoy_seed,
                 ..Default::default()
             };
-            // one index per polarity, built when first needed
-            let mut indexes: Vec<(i8, LibraryIndex)> = Vec::new();
+            let lf = filter.filter();
+            let lib = load_speclib(&library, &ap, &lf)?;
+            use massrust_metab::annotate::EntryMeta;
+            let keep = |e: usize| lf.keep(&lib.meta(e));
+            let keep_dyn: Option<&(dyn Fn(usize) -> bool + Sync)> = if lf.is_empty() { None } else { Some(&keep) };
+            /// Identity search on the sorted library, or Flash for the other modes.
+            enum Searcher<'a> {
+                Identity(massrust_metab::speclib::Part<'a>),
+                Flash(Box<LibraryIndex>),
+            }
+            impl SpectrumSearch for Searcher<'_> {
+                fn polarity(&self) -> i8 {
+                    match self {
+                        Searcher::Identity(x) => x.polarity(),
+                        Searcher::Flash(x) => x.polarity(),
+                    }
+                }
+                fn has_decoys(&self) -> bool {
+                    match self {
+                        Searcher::Identity(x) => x.has_decoys(),
+                        Searcher::Flash(x) => x.has_decoys(),
+                    }
+                }
+                fn entry(&self, spectrum: usize) -> usize {
+                    match self {
+                        Searcher::Identity(x) => x.entry(spectrum),
+                        Searcher::Flash(x) => x.entry(spectrum),
+                    }
+                }
+                fn search(&self, precursor_mz: f64, peaks: &[(f32, f32)], p: &AnnotateParams, s: &mut massrust_metab::entropy::Scratch) -> annotate::QueryHits {
+                    match self {
+                        Searcher::Identity(x) => x.search(precursor_mz, peaks, p, s),
+                        Searcher::Flash(x) => SpectrumSearch::search(x.as_ref(), precursor_mz, peaks, p, s),
+                    }
+                }
+            }
+            // one searcher per polarity, made when first needed
+            let mut indexes: Vec<(i8, Searcher)> = Vec::new();
             struct Searched {
                 label: String,
                 run: LcmsRun,
@@ -382,14 +482,24 @@ fn main() -> std::io::Result<()> {
                     }
                     if !indexes.iter().any(|x| x.0 == run.polarity) {
                         let t = Instant::now();
-                        let idx = LibraryIndex::new(&lib, run.polarity, &ap);
+                        let Some(part) = lib.part(run.polarity, keep_dyn) else {
+                            log::warn!("no library spectra of polarity {}", run.polarity);
+                            continue;
+                        };
+                        let n = part.n_searched();
+                        let s = if mode == SearchMode::Identity {
+                            Searcher::Identity(part)
+                        } else {
+                            Searcher::Flash(Box::new(part.library_index()))
+                        };
                         log::info!(
-                            "{} library spectra of polarity {} indexed in {:.2} s",
-                            idx.index.len(),
+                            "{} library spectra of polarity {} ready for {:?} search in {:.2} s",
+                            n,
                             run.polarity,
+                            mode,
                             t.elapsed().as_secs_f64()
                         );
-                        indexes.push((run.polarity, idx));
+                        indexes.push((run.polarity, s));
                     }
                     let idx = &indexes.iter().find(|x| x.0 == run.polarity).unwrap().1;
                     let t = Instant::now();
@@ -450,6 +560,43 @@ fn main() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A library for search: a `massmetab index` file (memory-mapped; its
+/// build parameters must match `ap`), or a library read and prepared in
+/// memory, with the entries `filter` keeps.
+fn load_speclib(
+    path: &std::path::Path,
+    ap: &massrust_metab::annotate::AnnotateParams,
+    filter: &massrust_metab::speclib::LibFilter,
+) -> std::io::Result<massrust_metab::speclib::SpecLib> {
+    use massrust_metab::annotate::EntryMeta;
+    use massrust_metab::speclib::SpecLib;
+    let t = Instant::now();
+    if !path.is_dir() && SpecLib::is_speclib(path) {
+        let lib = SpecLib::open(path)?;
+        lib.check(ap).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: {e}", path.display())))?;
+        log::info!(
+            "{}: library file with {} entries ({:.2} GB) opened in {:.3} s",
+            path.display(),
+            lib.n_entries(),
+            lib.n_bytes() as f64 / 1e9,
+            t.elapsed().as_secs_f64()
+        );
+        return Ok(lib);
+    }
+    let lib = massrust_metab::library::Library::open(path)?;
+    log::info!("{}: {} library spectra read in {:.1} s", path.display(), lib.len(), t.elapsed().as_secs_f64());
+    let t = Instant::now();
+    let source = path.file_name().map_or(String::new(), |s| s.to_string_lossy().into_owned());
+    let sl = SpecLib::build(&lib, ap, &source, |e| filter.keep(&lib.meta(e)));
+    log::info!(
+        "library prepared ({} decoys, {}) in {:.1} s",
+        ap.decoys.map_or("no", |d| d.label()),
+        if filter.is_empty() { "all spectra".to_string() } else { format!("{filter:?}") },
+        t.elapsed().as_secs_f64()
+    );
+    Ok(sl)
 }
 
 #[allow(clippy::too_many_arguments)]

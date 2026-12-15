@@ -74,6 +74,10 @@ other restricted tools are used through their papers only.
    similarity and Flash entropy search (identity, open, neutral loss,
    hybrid) ported from ms_entropy 1.6.2 (Apache-2.0) and checked against it
    to 1e-6. Library curation policy and rebuild: `LIBRARIES.md`.
+   Identity search runs on a precursor-sorted library (`speclib.rs`,
+   `massmetab index`): spectra cleaned, weighted and sorted by precursor
+   with their decoys, memory-mapped, so a 1.9 million spectrum library
+   opens in a millisecond. Flash is used for the precursor-free modes.
 
 10b. **Annotation FDR** (`decoy.rs`, `massmetab search --decoys`, default
     naive): decoy spectra built from the cleaned target spectrum (naive,

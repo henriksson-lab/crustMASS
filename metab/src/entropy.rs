@@ -447,6 +447,16 @@ impl FlashIndex {
     /// the search tolerance apart (cleaning with `min_diff_da` 0.05 allows
     /// tolerances up to 0.024 Da).
     pub fn build(spectra: &[(f64, Peaks)], weighted: bool) -> Self {
+        Self::build_inner(spectra, weighted, true)
+    }
+
+    /// As [`FlashIndex::build`] from spectra already passed through
+    /// [`FlashIndex::prepare`].
+    pub fn build_prepared(spectra: &[(f64, Peaks)], weighted: bool) -> Self {
+        Self::build_inner(spectra, weighted, false)
+    }
+
+    fn build_inner(spectra: &[(f64, Peaks)], weighted: bool, prepare: bool) -> Self {
         let mut order: Vec<u32> = (0..spectra.len() as u32).collect();
         order.sort_by(|&a, &b| spectra[a as usize].0.total_cmp(&spectra[b as usize].0));
         // (ion m/z, nl mass, intensity, spec position)
@@ -454,7 +464,7 @@ impl FlashIndex {
         let mut spec_start = vec![0u32];
         for (pos, &id) in order.iter().enumerate() {
             let (prec, peaks) = &spectra[id as usize];
-            let p = Self::prepare(peaks, weighted);
+            let p = if prepare { Self::prepare(peaks, weighted) } else { peaks.clone() };
             let pf = *prec as f32;
             all.extend(p.iter().map(|&(m, i)| (m, pf - m, i, pos as u32)));
             spec_start.push(all.len() as u32);
@@ -517,7 +527,7 @@ impl FlashIndex {
 
     /// Weighting (optional) and halving of intensities: the similarity is
     /// then the plain sum of the per-peak terms.
-    fn prepare(peaks: &[(f32, f32)], weighted: bool) -> Peaks {
+    pub fn prepare(peaks: &[(f32, f32)], weighted: bool) -> Peaks {
         let mut p = if weighted { apply_weight(peaks) } else { peaks.to_vec() };
         for x in &mut p {
             x.1 /= 2.0;

@@ -203,11 +203,57 @@ alone.
 ## Searching
 
 ```sh
-massmetab search run.raw --library massbank-2026.11-curated.msp --out hits.tsv
+# once per library (and per decoy method): a precursor-sorted library file
+massmetab index open-2026.12-curated.msp -o open-2026.12-curated.mslib
+# then
+massmetab search run1.raw run2.raw ... --library open-2026.12-curated.mslib --out hits.tsv
 ```
 
 The default is identity search: precursor within `--ppm`, entropy
 similarity at least 0.5, top 3 hits per feature, and library polarity equal
 to the run's. Open, neutral-loss and hybrid modes (`--mode`) search without
-the precursor restriction, for analogues. The speed test is
+the precursor restriction, for analogues.
+
+### The library file (`src/speclib.rs`)
+
+Identity search compares a query only with the library spectra whose
+precursor is within a few ppm: in the combined library a median of 177
+positive-mode spectra (90th percentile 599) for a query at a library mass,
+and 13 on average at a random mass. So it needs no fragment index.
+`massmetab index` writes the spectra sorted by precursor m/z, already
+cleaned and entropy-weighted, with one decoy each (naive by default), and
+the metadata reported with hits. `search` memory-maps the file, finds the
+precursor window by binary search and merges each candidate with the
+query. Only the pages of the candidates are read. Scores, decoys and
+q-values are identical to the Flash index path (unit tests; the
+20-run ENTACT output is byte-identical).
+
+The file records the cleaning, weighting, decoy method and seed it was
+built with, and `search` refuses parameters that disagree. Use another
+`index` run for, say, `--decoys spectrum`. Tolerances, minimum similarity
+and the number of hits are search-time choices. An MSP given to `search`
+is prepared in memory the same way on each run. For open, neutral-loss and
+hybrid search a Flash index is built from the file when needed.
+
+| library | MSP | `.mslib` | `index` | ready for search: MSP | ready: `.mslib` | memory: MSP | memory: `.mslib` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MassBank 2026.11 | 82 MB | 45 MB | 2 s | 2.3 s | 0.001 s | 0.4 GB | 0.4 GB |
+| combined open 2026.12 | 8.0 GB | 1.2 GB | 98 s (16 GB) | about 90 s | 0.001 s | about 15 GB | 0.6 GB |
+
+Memory is the peak RSS of `search` over the 20 ENTACT runs, mostly
+feature finding; the mapped library pages are shared between processes.
+The MSP reader parses in parallel: blank-line-separated chunks of the
+memory-mapped file. Before the library file, the combined MSP took 98 s
+to read and 58 s to index per polarity.
+
+Subsets, at `index` or `search` time (the latter applies them to the
+file's entries; a target's decoy goes with it):
+
+- `--source massbank,gnps,mona`;
+- `--only-library <names>` / `--exclude-library <names>` (GNPS or MoNA
+  sub-library, e.g. `--exclude-library Enveda-180`, which removes
+  1.16 million timsTOF spectra of screening compounds);
+- `--no-share-alike` (drop CC BY-SA records).
+
+The search speed test is
 `cargo run --release --example search_bench -- <library.msp> [step]`.

@@ -361,7 +361,54 @@ impl Library {
                 entries: vec![parse_massbank_record(&text)?],
             });
         }
-        Self::read_msp(BufReader::new(File::open(path)?))
+        Self::read_msp_file(path)
+    }
+
+    /// Read an MSP file in parallel: the memory-mapped file is cut at blank
+    /// lines (record boundaries) into chunks that are parsed independently;
+    /// the result equals [`Library::read_msp`] on the whole file.
+    pub fn read_msp_file(path: &Path) -> io::Result<Self> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len() as usize;
+        if len < (1 << 22) {
+            return Self::read_msp(BufReader::new(f));
+        }
+        // SAFETY: read-only mapping; the file must not be truncated while read
+        let m = unsafe { memmap2::Mmap::map(&f)? };
+        let b: &[u8] = &m;
+        let n_chunks = (rayon::current_num_threads() * 4).max(1);
+        let mut cuts = vec![0usize];
+        for k in 1..n_chunks {
+            let from = (len * k / n_chunks).max(*cuts.last().unwrap());
+            // the next blank line: "\n\n" or "\n\r\n"
+            let mut i = from;
+            let cut = loop {
+                match b[i..].iter().position(|&c| c == b'\n') {
+                    None => break len,
+                    Some(j) => {
+                        let e = i + j + 1;
+                        if b.get(e) == Some(&b'\n') {
+                            break e + 1;
+                        }
+                        if b.get(e) == Some(&b'\r') && b.get(e + 1) == Some(&b'\n') {
+                            break e + 2;
+                        }
+                        i = e;
+                    }
+                }
+            };
+            if cut > *cuts.last().unwrap() && cut < len {
+                cuts.push(cut);
+            }
+        }
+        cuts.push(len);
+        use rayon::prelude::*;
+        let parts: Vec<io::Result<Self>> = cuts.par_windows(2).map(|w| Self::read_msp(&b[w[0]..w[1]])).collect();
+        let mut entries = Vec::new();
+        for p in parts {
+            entries.append(&mut p?.entries);
+        }
+        Ok(Self { entries })
     }
 
     /// Read MSP.
@@ -732,6 +779,32 @@ PK$PEAK: m/z int. rel.int.
   179.0703 72563.875 750
 //
 ";
+
+    #[test]
+    fn parallel_msp_equals_sequential() {
+        let entries: Vec<LibraryEntry> = (0..20000)
+            .map(|i| LibraryEntry {
+                id: format!("X{i}"),
+                name: format!("n{i}"),
+                precursor_mz: Some(100.0 + i as f64 * 0.01),
+                polarity: if i % 3 == 0 { -1 } else { 1 },
+                ms_level: 2,
+                licence: "CC0".into(),
+                mz: (0..30).map(|k| 50.0 + k as f64).collect(),
+                intensity: (0..30).map(|k| (k * i % 97) as f32 + 1.0).collect(),
+                ..Default::default()
+            })
+            .collect();
+        let lib = Library { entries };
+        let path = std::env::temp_dir().join(format!("msp-par-{}.msp", std::process::id()));
+        lib.write_msp(&mut std::io::BufWriter::new(File::create(&path).unwrap())).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 1 << 22);
+        let a = Library::read_msp(BufReader::new(File::open(&path).unwrap())).unwrap();
+        let b = Library::read_msp_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(a.entries.len(), 20000);
+        assert_eq!(a.entries, b.entries);
+    }
 
     #[test]
     fn massbank_record() {

@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use massrust_metab::annotate::{assign_q_values, search_features, AnnotateParams, FeatureHits, LibraryIndex};
+use massrust_metab::annotate::{assign_q_values, search_features, AnnotateParams, FeatureHits};
+use massrust_metab::speclib::SpecLib;
 use massrust_metab::decoy::{DecoyMethod, FdrMethod, PROTON};
 use massrust_metab::library::Library;
 use massrust_metab::run::LcmsRun;
@@ -162,7 +163,6 @@ fn main() -> std::io::Result<()> {
         .map(|pol| (pol, lib.entries.iter().filter(|e| e.polarity == pol).map(|e| key14(&e.inchikey)).collect()))
         .collect();
     let mut mixes: HashMap<String, Mix> = HashMap::new();
-    let mut indexes: HashMap<(i8, usize), LibraryIndex> = HashMap::new();
     let mut runs: Vec<RunResult> = Vec::new();
     let fp = FeatureParams::new();
     let ap_of = |mi: usize| AnnotateParams {
@@ -171,6 +171,15 @@ fn main() -> std::io::Result<()> {
         top: 1,
         ..Default::default()
     };
+    // identity search on precursor-sorted libraries, one per decoy method
+    let t = Instant::now();
+    let libs: Vec<SpecLib> = (0..METHODS.len()).map(|mi| SpecLib::build(&lib, &ap_of(mi), "", |_| true)).collect();
+    println!("{} decoy libraries prepared in {:.1} s", libs.len(), t.elapsed().as_secs_f64());
+    let parts: HashMap<(i8, usize), massrust_metab::speclib::Part> = [1i8, -1]
+        .into_iter()
+        .flat_map(|pol| (0..METHODS.len()).map(move |mi| (pol, mi)))
+        .filter_map(|(pol, mi)| libs[mi].part(pol, None).map(|p| ((pol, mi), p)))
+        .collect();
     let (mut n_mix, mut n_in_lib, mut n_ms2) = (0usize, 0usize, 0usize);
     for path in &args[5..] {
         let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
@@ -211,8 +220,10 @@ fn main() -> std::io::Result<()> {
             let hits = (0..METHODS.len())
                 .map(|mi| {
                     let ap = ap_of(mi);
-                    let idx = indexes.entry((pol, mi)).or_insert_with(|| LibraryIndex::new(&lib, pol, &ap));
-                    search_features(&f, &run, &lib, idx, &ap)
+                    match parts.get(&(pol, mi)) {
+                        Some(idx) => search_features(&f, &run, &lib, idx, &ap),
+                        None => Vec::new(),
+                    }
                 })
                 .collect();
             runs.push(RunResult {

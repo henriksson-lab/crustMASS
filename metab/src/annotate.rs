@@ -110,6 +110,74 @@ pub struct Match {
     pub decoy_similarity: f32,
 }
 
+/// Library metadata of one entry, as reported with hits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Meta<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub adduct: &'a str,
+    pub formula: &'a str,
+    pub inchikey: &'a str,
+    pub instrument_type: &'a str,
+    pub licence: &'a str,
+    pub source: &'a str,
+    pub library: &'a str,
+    pub precursor_mz: Option<f64>,
+}
+
+/// Metadata of library entries by index: a [`Library`] or a
+/// [`crate::speclib::SpecLib`].
+pub trait EntryMeta: Sync {
+    fn meta(&self, entry: usize) -> Meta<'_>;
+}
+
+impl EntryMeta for Library {
+    fn meta(&self, entry: usize) -> Meta<'_> {
+        let e = &self.entries[entry];
+        Meta {
+            id: &e.id,
+            name: &e.name,
+            adduct: &e.adduct,
+            formula: &e.formula,
+            inchikey: &e.inchikey,
+            instrument_type: &e.instrument_type,
+            licence: &e.licence,
+            source: &e.source,
+            library: &e.library,
+            precursor_mz: e.precursor_mz,
+        }
+    }
+}
+
+/// Search of cleaned query spectra against the library spectra of one
+/// polarity: a [`LibraryIndex`] (Flash, every search mode) or a
+/// [`crate::speclib::Part`] (identity search).
+pub trait SpectrumSearch: Sync {
+    fn polarity(&self) -> i8;
+    /// Whether decoys are searched (q-values can be estimated).
+    fn has_decoys(&self) -> bool;
+    /// Library entry of target spectrum `spectrum` (a [`Hit::spectrum`]).
+    fn entry(&self, spectrum: usize) -> usize;
+    /// Target hits and the best decoy hit of a query; see
+    /// [`LibraryIndex::search`].
+    fn search(&self, precursor_mz: f64, peaks: &[(f32, f32)], p: &AnnotateParams, s: &mut Scratch) -> QueryHits;
+}
+
+impl SpectrumSearch for LibraryIndex {
+    fn polarity(&self) -> i8 {
+        self.polarity
+    }
+    fn has_decoys(&self) -> bool {
+        self.decoys.is_some()
+    }
+    fn entry(&self, spectrum: usize) -> usize {
+        self.entries[spectrum]
+    }
+    fn search(&self, precursor_mz: f64, peaks: &[(f32, f32)], p: &AnnotateParams, s: &mut Scratch) -> QueryHits {
+        LibraryIndex::search(self, precursor_mz, peaks, p, s)
+    }
+}
+
 /// A Flash entropy index over the library spectra of one polarity, and
 /// optionally one decoy per spectrum.
 #[derive(Debug, Clone)]
@@ -221,13 +289,13 @@ pub fn annotate(features: &[Feature], run: &LcmsRun, library: &Library, p: &Anno
 }
 
 /// As [`annotate`] with a prebuilt index (of the run's polarity).
-pub fn annotate_with(features: &[Feature], run: &LcmsRun, library: &Library, idx: &LibraryIndex, p: &AnnotateParams) -> Vec<Match> {
+pub fn annotate_with<L: EntryMeta + ?Sized, I: SpectrumSearch + ?Sized>(features: &[Feature], run: &LcmsRun, library: &L, idx: &I, p: &AnnotateParams) -> Vec<Match> {
     let mut hits = search_features(features, run, library, idx, p);
-    if idx.decoys.is_some() {
+    if idx.has_decoys() {
         assign_q_values(&mut hits, p.fdr);
     }
     let mut out: Vec<Match> = hits.into_iter().flat_map(|h| h.matches).collect();
-    if idx.decoys.is_some() {
+    if idx.has_decoys() {
         out.retain(|m| m.q_value <= p.max_q);
     }
     out
@@ -246,8 +314,14 @@ pub struct FeatureHits {
 /// Search the features with MS2 (each scored by its best scan) without
 /// q-values; see [`assign_q_values`]. Results of several runs can be pooled
 /// before q-values are assigned.
-pub fn search_features(features: &[Feature], run: &LcmsRun, library: &Library, idx: &LibraryIndex, p: &AnnotateParams) -> Vec<FeatureHits> {
-    if run.polarity == 0 || idx.polarity != run.polarity {
+pub fn search_features<L: EntryMeta + ?Sized, I: SpectrumSearch + ?Sized>(
+    features: &[Feature],
+    run: &LcmsRun,
+    library: &L,
+    idx: &I,
+    p: &AnnotateParams,
+) -> Vec<FeatureHits> {
+    if run.polarity == 0 || idx.polarity() != run.polarity {
         return Vec::new();
     }
     features
@@ -283,8 +357,8 @@ pub fn search_features(features: &[Feature], run: &LcmsRun, library: &Library, i
                 .into_iter()
                 .enumerate()
                 .map(|(r, (spec, sim, n, si))| {
-                    let entry = idx.entries[spec];
-                    let lp = library.entries[entry].precursor_mz.unwrap_or(f64::NAN);
+                    let entry = idx.entry(spec);
+                    let lp = library.meta(entry).precursor_mz.unwrap_or(f64::NAN);
                     Match {
                         feature: fi,
                         scan: si,
@@ -329,12 +403,12 @@ pub fn write_header(w: &mut impl Write) -> io::Result<()> {
 /// One row per match; feature ids are `first_id + feature index`, as in
 /// `features.tsv`; `label` names the run (first column). q-value and decoy
 /// similarity are empty without decoys.
-pub fn write_rows(w: &mut impl Write, matches: &[Match], features: &[Feature], run: &LcmsRun, library: &Library, first_id: usize, label: &str) -> io::Result<()> {
+pub fn write_rows<L: EntryMeta + ?Sized>(w: &mut impl Write, matches: &[Match], features: &[Feature], run: &LcmsRun, library: &L, first_id: usize, label: &str) -> io::Result<()> {
     let t = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let num = |x: f64, d: usize| if x.is_nan() { String::new() } else { format!("{x:.d$}") };
     for m in matches {
         let f = &features[m.feature];
-        let e = &library.entries[m.entry];
+        let e = library.meta(m.entry);
         writeln!(
             w,
             "{}\t{}\t{}\t{:.5}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -350,14 +424,14 @@ pub fn write_rows(w: &mut impl Write, matches: &[Match], features: &[Feature], r
             m.precursor_ppm,
             num(m.q_value, 5),
             num(m.decoy_similarity as f64, 4),
-            t(&e.id),
-            t(&e.name),
-            t(&e.adduct),
-            t(&e.formula),
-            t(&e.inchikey),
+            t(e.id),
+            t(e.name),
+            t(e.adduct),
+            t(e.formula),
+            t(e.inchikey),
             e.precursor_mz.map_or(String::new(), |x| format!("{x:.5}")),
-            t(&e.instrument_type),
-            t(&e.licence),
+            t(e.instrument_type),
+            t(e.licence),
         )?;
     }
     Ok(())

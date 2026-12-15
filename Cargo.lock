@@ -943,9 +943,11 @@ dependencies = [
 name = "massrust-metab"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "clap",
  "env_logger",
  "log",
+ "memmap2",
  "mzdata",
  "rayon",
 ]
