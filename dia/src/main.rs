@@ -158,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 t.elapsed().as_secs_f64()
             );
         }
-        Command::Predict { fasta: path, models, limit, out } => {
+        Command::Predict { fasta: path, models, limit, out, instrument, nce } => {
             let bytes = std::fs::read(&path)?;
             let proteins = fasta::read(BufReader::new(&bytes[..]))?;
             let lp = library::LibraryParams::default();
