@@ -30,6 +30,7 @@ pub mod peaks;
 pub mod recal;
 pub mod run;
 pub mod speclib;
+pub mod structure;
 pub mod traces;
 
 use adducts::AdductParams;

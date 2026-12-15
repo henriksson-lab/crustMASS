@@ -83,6 +83,32 @@ fn decoy_method(s: &str) -> std::io::Result<Option<massrust_metab::decoy::DecoyM
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Rank candidate structures for features with MS2 by a fingerprint
+    /// predicted from the spectrum (a model from tools/structure_model.py
+    /// and a candidate file of structures with fingerprints).
+    Structures {
+        /// Thermo .raw or centroided mzML files.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Model file (model.bin).
+        #[arg(long)]
+        model: PathBuf,
+        /// Candidate structures (.mscand).
+        #[arg(long)]
+        candidates: PathBuf,
+        /// Output table (TSV), one row per feature and candidate.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Candidate mass window around the neutral mass, ppm.
+        #[arg(long, default_value_t = 5.0)]
+        ppm: f64,
+        /// Candidates reported per feature.
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        /// Instrument class of the runs: orbitrap, tof, iontrap or other.
+        #[arg(long, default_value = "orbitrap")]
+        instrument: String,
+    },
     /// Prepare a spectral library for fast identity search: spectra cleaned,
     /// weighted and sorted by precursor m/z, with their decoys, in one file
     /// that `search -l` memory-maps.
@@ -352,6 +378,97 @@ fn main() -> std::io::Result<()> {
                 );
                 formula_score::write_rows(&mut w, &hits, &f, next_id)?;
                 next_id += n;
+            }
+        }
+        Cmd::Structures { inputs, model, candidates, out, ppm, top, instrument } => {
+            use massrust_metab::formula_score::IonType;
+            use massrust_metab::structure::{clean_query, Candidates, Instrument, Model};
+            use std::io::Write;
+            use rayon::prelude::*;
+            let inst = Instrument::parse(&instrument)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown instrument {instrument}")))?;
+            let model = Model::open(&model)?;
+            let cands = Candidates::open(&candidates)?;
+            log::info!("{} candidate structures", cands.len());
+            let mut w = BufWriter::new(File::create(&out)?);
+            writeln!(
+                w,
+                "run\tfeature_id\tpolarity\tmz\trt\tn_ms2\tion\tneutral_mass\trank\tscore\tscore_gap\tn_candidates\tinchikey\tname\tformula\tmass_ppm\tsmiles\tsources"
+            )?;
+            let fp = FeatureParams::new();
+            let mut next_id = 1;
+            for input in &inputs {
+                let label = input.file_name().map_or_else(|| input.display().to_string(), |s| s.to_string_lossy().into_owned());
+                for mut run in LcmsRun::open(input)? {
+                    let (f, _) = features_of(&mut run, &fp, &cal);
+                    let pol = run.polarity;
+                    let t = Instant::now();
+                    let rows: Vec<Vec<String>> = f
+                        .par_iter()
+                        .enumerate()
+                        .filter(|(_, x)| !x.ms2.is_empty() && pol != 0)
+                        .map(|(fi, x)| {
+                            let ion = x
+                                .adduct
+                                .as_ref()
+                                .and_then(|a| IonType::parse(a.adduct.name))
+                                .unwrap_or_else(|| IonType::protonated(x.charge.max(1) * pol as i32));
+                            let mut z = vec![0f32; model.n_bits];
+                            let mut k = 0;
+                            for &si in &x.ms2 {
+                                let s = &run.ms2[si];
+                                let q = clean_query(s.precursor_mz, s.mz.iter().copied().zip(s.intensity.iter().copied()));
+                                if q.is_empty() {
+                                    continue;
+                                }
+                                for (a, b) in z.iter_mut().zip(model.logits(s.precursor_mz, &q, &ion.name, inst, pol)) {
+                                    *a += b;
+                                }
+                                k += 1;
+                            }
+                            if k == 0 {
+                                return Vec::new();
+                            }
+                            z.iter_mut().for_each(|v| *v /= k as f32);
+                            let neutral = ion.neutral_mass(x.mz());
+                            let ranked = cands.rank(neutral, ppm, &z);
+                            let t = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+                            ranked
+                                .iter()
+                                .take(top)
+                                .enumerate()
+                                .map(|(r, &(ci, sc))| {
+                                    let c = cands.get(ci);
+                                    let gap = ranked.get(r + 1).map_or(String::new(), |n| format!("{:.2}", sc - n.1));
+                                    format!(
+                                        "{label}\t{}\t{pol}\t{:.5}\t{:.2}\t{}\t{}\t{:.5}\t{}\t{:.2}\t{gap}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}",
+                                        next_id + fi,
+                                        x.mz(),
+                                        x.rt(),
+                                        k,
+                                        ion.name,
+                                        neutral,
+                                        r + 1,
+                                        sc,
+                                        ranked.len(),
+                                        t(c.inchikey),
+                                        t(c.name),
+                                        t(c.formula),
+                                        (neutral - c.mass) / c.mass * 1e6,
+                                        t(c.smiles),
+                                        t(c.sources)
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let n_feat = rows.iter().filter(|r| !r.is_empty()).count();
+                    for r in rows.into_iter().flatten() {
+                        writeln!(w, "{r}")?;
+                    }
+                    log::info!("{label} (polarity {pol}): {n_feat} features with candidates in {:.1} s", t.elapsed().as_secs_f64());
+                    next_id += f.len();
+                }
             }
         }
         Cmd::Index { library, out, decoys, decoy_seed, unweighted, filter } => {
