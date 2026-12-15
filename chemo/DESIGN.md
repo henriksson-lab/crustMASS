@@ -84,6 +84,15 @@ The sparse PCA components 2-5 are noise with nearly equal eigenvalues
 host-side Lanczos work then dominates on the GPU. Running the whole
 iteration on the device is the next step if that matters.
 
+VST on sparse counts reads features from the transposed CSR matrix (12
+bytes per nonzero, no other copy). Each gene's dispersion maximises the
+Cox-Reid likelihood over a 41-point grid in `log alpha`, then by Brent's
+method; the likelihood is evaluated with one `log1p` per sample, with
+`ln mu` precomputed and the log-gamma ratios accumulated over the distinct
+counts. On 20000 x 5000 counts with 23M nonzeros the fit went from 500 to
+250 CPU seconds (`examples/vst_bench.rs`), with the same trend; the
+remaining time is that one logarithm per sample and evaluation.
+
 ## Saving models
 
 With the `serde` feature every fitted model, its options and the result types

@@ -56,12 +56,12 @@ pub struct Vst {
     pub extra_poisson: f64,
 }
 
-/// Counts in either layout, as needed here.
+/// Counts in either layout, read one feature (column) at a time.
 trait Counts: Sync {
     fn n(&self) -> usize;
     fn p(&self) -> usize;
-    /// Values of column j, as (row, value) pairs for nonzeros.
-    fn col_nonzero(&self, j: usize) -> Vec<(usize, f64)>;
+    /// Calls `f(row, value)` for the nonzeros of column `j`, in row order.
+    fn for_nonzero(&self, j: usize, f: &mut dyn FnMut(usize, f64));
 }
 
 impl Counts for Mat {
@@ -71,28 +71,24 @@ impl Counts for Mat {
     fn p(&self) -> usize {
         self.ncols()
     }
-    fn col_nonzero(&self, j: usize) -> Vec<(usize, f64)> {
-        self.col(j).iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(i, v)| (i, *v)).collect()
+    fn for_nonzero(&self, j: usize, f: &mut dyn FnMut(usize, f64)) {
+        for (i, &v) in self.col(j).iter().enumerate() {
+            if v != 0.0 {
+                f(i, v);
+            }
+        }
     }
 }
 
-/// Column view of a CSR matrix (built once).
+/// Column view of a CSR matrix: its transpose, 12 bytes per nonzero.
 struct CscView {
     n: usize,
-    cols: Vec<Vec<(usize, f64)>>,
+    t: CsrMat,
 }
 
 impl CscView {
     fn new(x: &CsrMat) -> Self {
-        let n = x.indptr().len() - 1;
-        let p = crate::kernel::LinOp::ncols(x);
-        let mut cols = vec![vec![]; p];
-        for i in 0..n {
-            for k in x.indptr()[i]..x.indptr()[i + 1] {
-                cols[x.indices()[k] as usize].push((i, x.values()[k]));
-            }
-        }
-        CscView { n, cols }
+        CscView { n: x.indptr().len() - 1, t: x.transpose() }
     }
 }
 
@@ -101,34 +97,35 @@ impl Counts for CscView {
         self.n
     }
     fn p(&self) -> usize {
-        self.cols.len()
+        self.t.indptr().len() - 1
     }
-    fn col_nonzero(&self, j: usize) -> Vec<(usize, f64)> {
-        self.cols[j].clone()
+    fn for_nonzero(&self, j: usize, f: &mut dyn FnMut(usize, f64)) {
+        let r = self.t.indptr()[j]..self.t.indptr()[j + 1];
+        for (&i, &v) in self.t.indices()[r.clone()].iter().zip(&self.t.values()[r]) {
+            f(i as usize, v);
+        }
     }
 }
 
 fn check_counts<C: Counts>(c: &C) -> Result<()> {
-    for j in 0..c.p() {
-        for (_, v) in c.col_nonzero(j) {
-            if !v.is_finite() || v < 0.0 {
-                return Err(ChemoError::Domain("counts must be finite and non-negative".into()));
-            }
-        }
+    let bad = (0..c.p()).into_par_iter().any(|j| {
+        let mut bad = false;
+        c.for_nonzero(j, &mut |_, v| bad |= !v.is_finite() || v < 0.0);
+        bad
+    });
+    if bad {
+        return Err(ChemoError::Domain("counts must be finite and non-negative".into()));
     }
     Ok(())
 }
 
 fn size_factors<C: Counts>(c: &C, method: SizeFactors) -> Result<Vec<f64>> {
     let (n, p) = (c.n(), c.p());
-    let cols: Vec<Vec<(usize, f64)>> = (0..p).map(|j| c.col_nonzero(j)).collect();
     let sf = match method {
         SizeFactors::TotalCount => {
             let mut tot = vec![0.0; n];
-            for col in &cols {
-                for &(i, v) in col {
-                    tot[i] += v;
-                }
+            for j in 0..p {
+                c.for_nonzero(j, &mut |i, v| tot[i] += v);
             }
             let lg = tot.iter().map(|t| t.ln()).sum::<f64>() / n as f64;
             tot.iter().map(|t| t / lg.exp()).collect::<Vec<_>>()
@@ -136,14 +133,17 @@ fn size_factors<C: Counts>(c: &C, method: SizeFactors) -> Result<Vec<f64>> {
         SizeFactors::MedianRatio | SizeFactors::PosCounts => {
             let pos = method == SizeFactors::PosCounts;
             let mut ratios: Vec<Vec<f64>> = vec![vec![]; n];
-            for col in &cols {
+            let mut col: Vec<(usize, f64)> = Vec::new();
+            for j in 0..p {
+                col.clear();
+                c.for_nonzero(j, &mut |i, v| col.push((i, v.ln())));
                 if col.is_empty() || (!pos && col.len() < n) {
                     continue;
                 }
                 // log geometric mean; poscounts divides by n (zeros count as 1).
-                let lgm = col.iter().map(|(_, v)| v.ln()).sum::<f64>() / if pos { n as f64 } else { col.len() as f64 };
-                for &(i, v) in col {
-                    ratios[i].push(v.ln() - lgm);
+                let lgm = col.iter().map(|(_, l)| l).sum::<f64>() / if pos { n as f64 } else { col.len() as f64 };
+                for &(i, l) in &col {
+                    ratios[i].push(l - lgm);
                 }
             }
             let mut sf: Vec<f64> = ratios.iter().map(|r| median(r).exp()).collect();
@@ -194,11 +194,88 @@ fn ln_gamma_ratio(r: f64, k: f64, lgr: f64) -> f64 {
     }
 }
 
+/// The likelihood of [`nb_cr_loglik`] for one gene, arranged for repeated
+/// evaluation: with `L_i = ln(1 + alpha mu_i)`,
+/// `ll = sum_{k_i > 0} [lnG(r + k_i) - lnG(r) + k_i (ln mu_i + ln alpha - L_i)]
+///      - r sum_i L_i - 0.5 ln sum_i mu_i / (1 + alpha mu_i)`,
+/// one logarithm per sample. The log-gamma ratios use the distinct counts.
+struct GeneLik<'a> {
+    mu: &'a [f64],
+    /// Nonzero samples, ascending: (sample, k, ln mu).
+    nz: Vec<(usize, f64, f64)>,
+    /// Distinct integer counts up to 4096, ascending, with multiplicities.
+    int_counts: Vec<(usize, f64)>,
+    /// Other nonzero counts (fractional or large).
+    other_counts: Vec<f64>,
+}
+
+impl<'a> GeneLik<'a> {
+    fn new(counts: &[f64], mu: &'a [f64]) -> Self {
+        let nz: Vec<(usize, f64, f64)> = counts
+            .iter()
+            .zip(mu)
+            .enumerate()
+            .filter(|(_, (k, _))| **k > 0.0)
+            .map(|(i, (&k, &m))| (i, k, m.ln()))
+            .collect();
+        let mut ints: Vec<usize> = vec![];
+        let mut other_counts = vec![];
+        for &(_, k, _) in &nz {
+            if k.fract() == 0.0 && k <= 4096.0 {
+                ints.push(k as usize);
+            } else {
+                other_counts.push(k);
+            }
+        }
+        ints.sort_unstable();
+        let mut int_counts: Vec<(usize, f64)> = vec![];
+        for k in ints {
+            match int_counts.last_mut() {
+                Some((v, m)) if *v == k => *m += 1.0,
+                _ => int_counts.push((k, 1.0)),
+            }
+        }
+        GeneLik { mu, nz, int_counts, other_counts }
+    }
+
+    fn eval(&self, alpha: f64) -> f64 {
+        let r = 1.0 / alpha;
+        let la = alpha.ln();
+        // Log-gamma ratios: sum_{i<k} ln(r + i), accumulated over ascending k.
+        let mut lg = 0.0;
+        let (mut acc, mut upto) = (0.0, 0usize);
+        for &(k, mult) in &self.int_counts {
+            while upto < k {
+                acc += (r + upto as f64).ln();
+                upto += 1;
+            }
+            lg += mult * acc;
+        }
+        if !self.other_counts.is_empty() {
+            let lgr = ln_gamma(r);
+            lg += self.other_counts.iter().map(|&k| ln_gamma(r + k) - lgr).sum::<f64>();
+        }
+        let (mut sum_l, mut w, mut kl) = (0.0, 0.0, 0.0);
+        let mut next = self.nz.iter().peekable();
+        for (i, &m) in self.mu.iter().enumerate() {
+            let l = (alpha * m).ln_1p();
+            sum_l += l;
+            w += m / (1.0 + alpha * m);
+            if let Some(&(_, k, lm)) = next.next_if(|e| e.0 == i) {
+                kl += k * (lm + la - l);
+            }
+        }
+        lg - r * sum_l + kl - 0.5 * w.ln()
+    }
+}
+
 /// Maximise over `log alpha` in `[ln(MIN), ln(max)]`: a coarse grid, then
-/// golden-section search around the best grid point.
+/// Brent's method (golden section with parabolic steps) around the best grid
+/// point.
 fn gene_dispersion(counts: &[f64], mu: &[f64], max_disp: f64) -> f64 {
     let (lo, hi) = (MIN_DISPERSION.ln(), max_disp.ln());
-    let f = |la: f64| nb_cr_loglik(counts, mu, la.exp());
+    let lik = GeneLik::new(counts, mu);
+    let f = |la: f64| lik.eval(la.exp());
     let grid = 40;
     let step = (hi - lo) / grid as f64;
     let (mut best, mut best_v) = (lo, f64::NEG_INFINITY);
@@ -210,30 +287,80 @@ fn gene_dispersion(counts: &[f64], mu: &[f64], max_disp: f64) -> f64 {
             best = la;
         }
     }
-    let (mut a, mut b) = ((best - step).max(lo), (best + step).min(hi));
-    let gr = (5f64.sqrt() - 1.0) / 2.0;
-    let mut c = b - gr * (b - a);
-    let mut d = a + gr * (b - a);
-    let (mut fc, mut fd) = (f(c), f(d));
-    for _ in 0..100 {
-        if fc > fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - gr * (b - a);
-            fc = f(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + gr * (b - a);
-            fd = f(d);
-        }
-        if b - a < 1e-10 {
+    let x = brent_max(f, (best - step).max(lo), (best + step).min(hi), 1e-10);
+    if f(x) >= best_v {
+        x.exp()
+    } else {
+        best.exp()
+    }
+}
+
+/// Maximum of a unimodal `f` on `[a, b]` by Brent's method; `tol` is the
+/// absolute tolerance on the argument.
+fn brent_max(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64, tol: f64) -> f64 {
+    let g = |x: f64| -f(x);
+    let c = (3.0 - 5f64.sqrt()) / 2.0;
+    let mut x = a + c * (b - a);
+    let (mut w, mut v) = (x, x);
+    let mut fx = g(x);
+    let (mut fw, mut fv) = (fx, fx);
+    let (mut d, mut e) = (0.0f64, 0.0f64);
+    for _ in 0..200 {
+        let m = 0.5 * (a + b);
+        let tol1 = tol + 1e-12 * x.abs();
+        let tol2 = 2.0 * tol1;
+        if (x - m).abs() <= tol2 - 0.5 * (b - a) {
             break;
         }
+        let mut golden = true;
+        if e.abs() > tol1 {
+            // Parabola through x, w, v.
+            let r = (x - w) * (fx - fv);
+            let mut q = (x - v) * (fx - fw);
+            let mut p = (x - v) * q - (x - w) * r;
+            q = 2.0 * (q - r);
+            if q > 0.0 {
+                p = -p;
+            } else {
+                q = -q;
+            }
+            if p.abs() < (0.5 * q * e).abs() && p > q * (a - x) && p < q * (b - x) {
+                e = d;
+                d = p / q;
+                let u = x + d;
+                if u - a < tol2 || b - u < tol2 {
+                    d = if x < m { tol1 } else { -tol1 };
+                }
+                golden = false;
+            }
+        }
+        if golden {
+            e = if x < m { b - x } else { a - x };
+            d = c * e;
+        }
+        let u = if d.abs() >= tol1 { x + d } else { x + tol1.copysign(d) };
+        let fu = g(u);
+        if fu <= fx {
+            if u < x {
+                b = x;
+            } else {
+                a = x;
+            }
+            (v, fv, w, fw, x, fx) = (w, fw, x, fx, u, fu);
+        } else {
+            if u < x {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || w == x {
+                (v, fv, w, fw) = (w, fw, u, fu);
+            } else if fu <= fv || v == x || v == w {
+                (v, fv) = (u, fu);
+            }
+        }
     }
-    (0.5 * (a + b)).exp()
+    x
 }
 
 /// Gamma GLM with identity link of `disp ~ a0 + a1 / mean`, by IRLS, with
@@ -294,11 +421,8 @@ impl Vst {
         let per_gene: Vec<(f64, f64)> = (0..p)
             .into_par_iter()
             .map(|j| {
-                let nz = c.col_nonzero(j);
                 let mut k = vec![0.0; n];
-                for (i, v) in nz {
-                    k[i] = v;
-                }
+                c.for_nonzero(j, &mut |i, v| k[i] = v);
                 let bm = k.iter().zip(&sf).map(|(v, s)| v / s).sum::<f64>() / n as f64;
                 if bm <= 0.0 {
                     return (0.0, f64::NAN);
@@ -373,4 +497,28 @@ impl Vst {
 /// DESeq2's closed-form VST for the parametric trend `a0 + a1 / mu`.
 pub fn vst_value(q: f64, a0: f64, a1: f64) -> f64 {
     ((1.0 + a1 + 2.0 * a0 * q + 2.0 * (a0 * q * (1.0 + a1 + a0 * q)).sqrt()) / (4.0 * a0)).log2()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_likelihood_equals_the_reference() {
+        let counts = [0.0, 3.0, 1.0, 0.0, 12.0, 7.0, 3.0, 0.0, 5000.0, 2.5];
+        let mu: Vec<f64> = (0..counts.len()).map(|i| 0.5 + i as f64 * 0.7).collect();
+        let lik = GeneLik::new(&counts, &mu);
+        for alpha in [1e-8, 1e-4, 0.01, 0.3, 2.0, 40.0] {
+            let (a, b) = (lik.eval(alpha), nb_cr_loglik(&counts, &mu, alpha));
+            assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "alpha {alpha}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn brent_finds_the_maximum() {
+        let x = brent_max(|x| -(x - 0.3).powi(2) + 0.1 * (x - 0.3).powi(3), -2.0, 2.0, 1e-10);
+        assert!((x - 0.3).abs() < 1e-8, "{x}");
+        let edge = brent_max(|x| x, 0.0, 1.0, 1e-10);
+        assert!(edge > 1.0 - 1e-8, "{edge}");
+    }
 }
