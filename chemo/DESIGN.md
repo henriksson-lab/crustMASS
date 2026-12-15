@@ -22,6 +22,7 @@ so it can be split out later. See ROADMAP.md, workstream D.
 | `multiblock` | MB-PCA and MB-PLS (concatenated block-scaled blocks; super weights, block weights, block scores, block importance), hierarchical models (base PCA/PLS per block, top PCA/PLS on their scores). |
 | `batch` | Batch evolution models (Wold 1998): observation-level PLS against maturity, per-batch score/DModX trajectories on a common maturity grid, control bands, monitoring of new batches, batch-level models on unfolded trajectories. |
 | `multilevel` | Paired and repeated-measures designs: within-subject matrix, cross-validation segments by subject, multilevel PLS-DA/OPLS-DA (Westerhuis 2010) with permutations restricted to subjects, paired differences for OPLS-EP (`Opls::fit_ep`, Jonsson 2015) with a sign-flip permutation test. |
+| `importance` | Selectivity ratio by target projection (Rajalahti 2009) and significance multivariate correlation, sMC (Tran 2014), per response of a PLS or OPLS model, with F-based p-values. Checked by identities in `tests/importance.rs`: for a one-component PLS the selectivity ratio is `R2_j / (1 - R2_j)`, the OPLS target-projected score is the predictive score, sMC against a dense evaluation of its definition. |
 | `diagnostics` | `LatentModel` (implemented by PCA, PLS and OPLS): Hotelling T2 and its F-based limit and ellipse, DModX (normalised, with SIMCA's correction factor) and its limit, R2 per variable, score/T2/residual contributions, projection of new rows. |
 | `jackknife` | Jack-knife standard errors and t-intervals (`G - 1` degrees of freedom) for coefficients (scaled or original units), loadings and VIP of PLS and OPLS, from the models refitted without each CV segment (kept during the fit); centred on the full model (Martens and Martens 2000, default) or the segment mean (Tukey). |
 | `validation` | Permutation tests for R2Y and Q2 (p-values, SIMCA intercepts), CV-ANOVA, confusion matrices. |
@@ -246,6 +247,10 @@ matrix unfolds component-major.
 - Batch evolution: Wold et al. 1998.
 - Multilevel PLS-DA: Westerhuis et al. 2010, Metabolomics 6:119. OPLS-EP:
   Jonsson et al. 2015, Metabolomics 11:1667.
+- Selectivity ratio: Kvalheim and Karstang 1989; Rajalahti et al. 2009,
+  Chemometr. Intell. Lab. 95:35. sMC: Tran et al. 2014, Metabolomics 10:1251.
+- OPLS as a post-transformation of PLS: Ergon 2005; Kemsley and Tapp 2009
+  (checked in `tests/consistency.rs`).
 - Jack-knife: Efron and Gong 1983; Martens and Martens 2000.
 - CV-ANOVA: Eriksson, Trygg and Wold 2008. Permutation p-values: Phipson and
   Smyth 2010.

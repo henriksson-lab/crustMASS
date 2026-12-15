@@ -180,6 +180,7 @@ pub mod cv;
 pub mod diagnostics;
 #[cfg(feature = "cuda")]
 pub mod gpu;
+pub mod importance;
 pub mod io;
 pub mod jackknife;
 pub mod kernel;
@@ -200,6 +201,7 @@ pub mod vst;
 pub use batch::{BatchEvolution, BatchOptions};
 pub use cv::Folds;
 pub use diagnostics::{LatentModel, Projection, Residuals};
+pub use importance::Importance;
 pub use jackknife::{Centre, Jackknife};
 pub use kernel::{Data, Kernel, LinOp};
 pub use mat::{Mat, MissingScores};

@@ -42,6 +42,69 @@ fn opls_fit_equals_pls_with_same_number_of_components() {
     }
 }
 
+/// OPLS is a rotation of PLS with the same number of components (Ergon
+/// 2005; Kemsley & Tapp 2009): the regression vector is the same, the
+/// predictive score is proportional to the fitted (scaled) y, the orthogonal
+/// scores span the rest of the PLS score space, and the X residuals agree.
+#[test]
+fn opls_is_a_post_transformation_of_pls() {
+    let (x, y) = data(30, 12);
+    for k in 1..4 {
+        let o = Opls::fit(&x, &y, &OplsOptions { n_ortho: Some(k), folds: None, ..Default::default() }).unwrap();
+        let p = Pls::fit(
+            &x,
+            &Mat::from_column(&y),
+            &PlsOptions { n_components: Some(k + 1), folds: None, ..Default::default() },
+        )
+        .unwrap();
+        let (bo, bp) = (o.coefficients(), &p.coefficients);
+        let scale = bp.col(0).iter().map(|v| v.abs()).fold(0.0, f64::max);
+        for j in 0..12 {
+            assert!((bo.get(j, 0) - bp.get(j, 0)).abs() < 1e-8 * scale, "k={k} b_{j}");
+        }
+        // Fitted scaled y from PLS: T C'.
+        let yhat: Vec<f64> =
+            (0..30).map(|i| (0..=k).map(|a| p.scores.get(i, a) * p.y_weights.get(0, a)).sum()).collect();
+        let tp = o.scores.col(0);
+        assert!((cosine(tp, &yhat).abs() - 1.0).abs() < 1e-10, "k={k}");
+        // Each orthogonal score is orthogonal to t_p and lies in span(T_PLS).
+        let tq = orthonormal(&p.scores);
+        for a in 0..k {
+            let to = o.ortho_scores.col(a);
+            assert!(cosine(to, tp).abs() < 1e-10);
+            let proj: f64 = tq.iter().map(|q| dot(q, to).powi(2)).sum();
+            assert!((proj / dot(to, to) - 1.0).abs() < 1e-10, "k={k} a={a}");
+        }
+        for (a, b) in o.residuals.col_ss.iter().zip(&p.residuals.col_ss) {
+            assert!((a - b).abs() < 1e-9 * (1.0 + b));
+        }
+    }
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+}
+
+/// Orthonormal basis of the column space (modified Gram-Schmidt).
+fn orthonormal(t: &Mat) -> Vec<Vec<f64>> {
+    let mut q: Vec<Vec<f64>> = vec![];
+    for a in 0..t.ncols() {
+        let mut v = t.col(a).to_vec();
+        for b in &q {
+            let c = dot(&v, b);
+            v.iter_mut().zip(b).for_each(|(x, y)| *x -= c * y);
+        }
+        let n = dot(&v, &v).sqrt();
+        v.iter_mut().for_each(|x| *x /= n);
+        q.push(v);
+    }
+    q
+}
+
 #[test]
 fn predictions_on_new_rows() {
     let (x, y) = data(40, 10);
