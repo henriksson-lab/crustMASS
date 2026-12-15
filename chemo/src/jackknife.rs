@@ -173,7 +173,7 @@ impl crate::Pls {
 impl crate::Opls {
     /// Jack-knife of the regression coefficients for scaled data, `p x m`.
     pub fn coefficient_jackknife(&self, centre: Centre) -> Result<Jackknife> {
-        Jackknife::new(&self.scaled_coefficients(), &segments(&self.segment_models)?.coefficients, centre)
+        Jackknife::new(&self.coefficients(), &segments(&self.segment_models)?.coefficients, centre)
     }
 
     /// Jack-knife of the regression coefficients for unscaled data.

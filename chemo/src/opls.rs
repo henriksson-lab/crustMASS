@@ -510,7 +510,7 @@ impl Opls {
 
     /// Regression coefficients for scaled data, `Y_s = X_s B` (`p x m`):
     /// `B = R_pred C'`, with `R_pred` the projection weights of `T`.
-    pub fn scaled_coefficients(&self) -> Mat {
+    pub fn coefficients(&self) -> Mat {
         let r = self.projection_weights();
         let mut rp = Mat::empty(r.nrows());
         for a in 0..self.n_pred() {
@@ -521,7 +521,7 @@ impl Opls {
 
     /// Regression coefficients for unscaled data, `y_k = b0_k + x'b_k`.
     pub fn coefficients_original(&self) -> (Vec<f64>, Mat) {
-        pls::original_coefficients(&self.scaled_coefficients(), &self.x_scaler, &self.y_scaler)
+        pls::original_coefficients(&self.coefficients(), &self.x_scaler, &self.y_scaler)
     }
 
     /// Predicted class (OPLS-DA only): with two classes, the second when the

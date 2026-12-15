@@ -19,6 +19,24 @@
 //!
 //! The leading singular vectors of `X'Y` are found without forming it when
 //! both blocks are wide.
+//!
+//! ```
+//! use chemo::stats::Rng;
+//! use chemo::{Mat, O2pls, O2plsOptions};
+//!
+//! // Two blocks on the same 30 samples sharing one latent factor.
+//! let mut r = Rng::new(3);
+//! let t: Vec<f64> = (0..30).map(|_| r.normal()).collect();
+//! let block = |p: usize, r: &mut Rng| {
+//!     Mat::from_rows(&(0..30).map(|i| (0..p).map(|j| t[i] * (j as f64 + 1.0) + 0.3 * r.normal()).collect::<Vec<_>>()).collect::<Vec<_>>())
+//! };
+//! let (x, y) = (block(8, &mut r)?, block(5, &mut r)?);
+//! let opts = O2plsOptions { n_joint: 1, n_x_ortho: 1, n_y_ortho: 0, ..Default::default() };
+//! let m = O2pls::fit(&x, &y, &opts)?;
+//! let y_hat = m.predict_y(&x)?; // 30 x 5
+//! # assert!(m.r2y > 0.8 && y_hat.ncols() == 5);
+//! # Ok::<(), chemo::ChemoError>(())
+//! ```
 
 use rayon::prelude::*;
 

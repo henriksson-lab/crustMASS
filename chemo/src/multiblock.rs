@@ -15,6 +15,28 @@
 //! **Hierarchical models.** Base models (PCA or PLS) are fitted per block and
 //! their scores become the variables of a top model (PCA or PLS), as in
 //! SIMCA's hierarchical models.
+//!
+//! ```
+//! use chemo::stats::Rng;
+//! use chemo::{BlockWeight, Mat, MbPls, PlsOptions};
+//!
+//! let mut r = Rng::new(4);
+//! let t: Vec<f64> = (0..30).map(|_| r.normal()).collect();
+//! let mut block = |p: usize| {
+//!     let mut b = Mat::zeros(30, p);
+//!     (0..30).for_each(|i| (0..p).for_each(|j| b.set(i, j, t[i] * (j as f64 - 1.0) + 0.5 * r.normal())));
+//!     b
+//! };
+//! let blocks = vec![block(12), block(4)];
+//! let y = Mat::from_column(&t);
+//! let opts = PlsOptions { n_components: Some(1), ..Default::default() };
+//! let m = MbPls::fit(&blocks, &y, BlockWeight::SqrtVariables, &opts)?;
+//! // Block importance (super weights, blocks x components) and the model.
+//! let w = &m.blocks.super_weights;
+//! let y_hat = m.predict(&blocks)?;
+//! # assert_eq!((w.nrows(), y_hat.nrows()), (2, 30));
+//! # Ok::<(), chemo::ChemoError>(())
+//! ```
 
 use crate::kernel::{Data, Kernel};
 use crate::mat::{dot, Mat};

@@ -251,7 +251,7 @@ fn run_pls(name: &str) -> Pls {
         let r = m.rmsee(&y).unwrap();
         let pooled = (r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64).sqrt();
         close_signif("RMSEE", pooled, num(&fx["summary"]["RMSEE"]));
-        close_cols("fitted", &m.fitted().unwrap(), &mat(&fx["yPredTrain"]), TOL);
+        close_cols("fitted", &m.fitted(), &mat(&fx["yPredTrain"]), TOL);
     }
     close_cols("transform", &m.transform(&x).unwrap(), &m.scores, 1e-9);
     check_diagnostics(&fx, &m);

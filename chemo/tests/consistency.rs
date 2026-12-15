@@ -33,7 +33,7 @@ fn opls_fit_equals_pls_with_same_number_of_components() {
             &PlsOptions { n_components: Some(k + 1), folds: None, ..Default::default() },
         )
         .unwrap();
-        let (fo, fp) = (o.fitted(), p.fitted().unwrap());
+        let (fo, fp) = (o.fitted(), p.fitted());
         for (i, v) in fo.col(0).iter().enumerate() {
             assert!((v - fp.get(i, 0)).abs() < 1e-8, "k={k} i={i}");
         }

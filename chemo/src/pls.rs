@@ -376,9 +376,9 @@ impl Pls {
     }
 
     /// Fitted Y for the training data, in original units.
-    pub fn fitted(&self) -> Result<Mat> {
+    pub fn fitted(&self) -> Mat {
         let ys = self.scores.matmul(&self.y_weights.transpose());
-        self.y_scaler.inverse_transform(&ys)
+        self.y_scaler.inverse_transform(&ys).expect("consistent shapes")
     }
 
     /// Regression coefficients for unscaled X and Y:
@@ -390,7 +390,7 @@ impl Pls {
     /// Root mean square error of estimation per Y column:
     /// `sqrt(SS(y - y_fit) / (n - 1 - A))`.
     pub fn rmsee(&self, y: &Mat) -> Result<Vec<f64>> {
-        rmsee(y, &self.fitted()?, self.n_components())
+        rmsee(y, &self.fitted(), self.n_components())
     }
 
     /// Root mean square error of cross-validation per Y column:

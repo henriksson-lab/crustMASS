@@ -147,7 +147,7 @@ fn diagnostics_identities() {
     }
     let pls = Pls::fit(&x, &Mat::from_column(&y), &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
     let (b0, b) = pls.coefficients_original();
-    let fit = pls.fitted().unwrap();
+    let fit = pls.fitted();
     for i in 0..n {
         let yp = b0[0] + x.row(i).iter().zip(b.col(0)).map(|(a, c)| a * c).sum::<f64>();
         assert!((yp - fit.get(i, 0)).abs() < 1e-9);
@@ -455,7 +455,7 @@ fn multi_response_opls() {
     // Without orthogonal components OPLS is PLS.
     let o = Opls::fit_multi(&x, &y, &OplsOptions { n_ortho: Some(0), n_pred: Some(2), ..Default::default() }).unwrap();
     let p = Pls::fit(&x, &y, &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
-    assert!(max_abs_diff(o.fitted().as_slice(), p.fitted().unwrap().as_slice()) < 1e-9);
+    assert!(max_abs_diff(o.fitted().as_slice(), p.fitted().as_slice()) < 1e-9);
     assert!((o.r2y - p.r2y_cum[1]).abs() < 1e-10);
     // With orthogonal components: scores uncorrelated with both responses.
     let m = Opls::fit_multi(&x, &y, &OplsOptions { n_ortho: Some(2), ..Default::default() }).unwrap();
