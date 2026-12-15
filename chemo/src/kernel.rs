@@ -60,6 +60,13 @@ pub trait Kernel: Clone + Send + Sync {
     fn has_missing(&self) -> bool {
         false
     }
+    /// Leading unit eigenvector of `E'E` (or of `EE'` with `row_space`) by
+    /// Lanczos from `v0`, with the number of operator applications, when
+    /// the kernel can compute it on its own device; `None` otherwise.
+    #[doc(hidden)]
+    fn top_eigvec(&self, _row_space: bool, _v0: &[f64], _tol: f64, _max_ops: usize) -> Option<(Vec<f64>, usize)> {
+        None
+    }
     /// The kernel restricted to the given rows (deflations included).
     fn select_rows(&self, idx: &[usize]) -> Self;
     /// The given rows of `E` as a dense matrix.
@@ -239,6 +246,30 @@ pub trait LinOp: Clone + Send + Sync {
     fn col_stats(&self, rows: Option<&[usize]>) -> (Vec<f64>, Vec<f64>);
     /// The given rows, dense.
     fn rows_dense(&self, rows: &[usize]) -> Mat;
+    /// [`Kernel::top_eigvec`] of the implicit kernel described by `parts`,
+    /// for operators that keep the whole Lanczos iteration on a device.
+    #[doc(hidden)]
+    fn gram_top_eigvec(
+        &self,
+        _parts: &ImplicitParts,
+        _row_space: bool,
+        _v0: &[f64],
+        _tol: f64,
+        _max_ops: usize,
+    ) -> Option<(Vec<f64>, usize)> {
+        None
+    }
+}
+
+/// `E = (X - 1 m') diag(inv_scale) - sum_k t_k p_k'` restricted to `rows`
+/// (all rows if `None`); `t_k` has one entry per selected row.
+#[doc(hidden)]
+pub struct ImplicitParts<'a> {
+    pub rows: Option<&'a [usize]>,
+    pub mean: &'a [f64],
+    pub inv_scale: &'a [f64],
+    pub t: &'a [Vec<f64>],
+    pub p: &'a [Vec<f64>],
 }
 
 /// A kernel that applies centring, scaling and deflation implicitly:
@@ -334,6 +365,16 @@ impl<L: LinOp> Kernel for ImplicitKernel<L> {
             r.iter_mut().zip(p).for_each(|(a, b)| *a -= c * b);
         }
         r
+    }
+    fn top_eigvec(&self, row_space: bool, v0: &[f64], tol: f64, max_ops: usize) -> Option<(Vec<f64>, usize)> {
+        let parts = ImplicitParts {
+            rows: self.rows.as_ref().map(|r| r.as_slice()),
+            mean: &self.mean,
+            inv_scale: &self.inv_scale,
+            t: &self.t,
+            p: &self.p,
+        };
+        self.op.gram_top_eigvec(&parts, row_space, v0, tol, max_ops)
     }
     fn deflate(&mut self, t: &[f64], p: &[f64]) {
         // ||E - t p'||^2 = ||E||^2 - 2 p'E't + (t't)(p'p)

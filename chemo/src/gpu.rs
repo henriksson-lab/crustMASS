@@ -4,9 +4,11 @@
 //! [`GpuMat`] implements [`LinOp`], so it plugs into [`ImplicitKernel`] like
 //! a sparse matrix: every model (PCA, PLS, OPLS, O2PLS), cross-validation and
 //! diagnostic runs unchanged, with the products `X v` and `X'u` on the
-//! device and the small vector work on the host. One-off statistics (column
-//! sums, row sums of squares, dense rows for cross-validation) use a host
-//! copy of the matrix. Products are serialised through one CUDA stream.
+//! device and the small vector work on the host. The Lanczos iterations
+//! that start each PCA component run entirely on the device. One-off
+//! statistics (column sums, row sums of squares, dense rows for
+//! cross-validation) use a host copy of the matrix. Products are serialised
+//! through one CUDA stream.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +18,7 @@ use cudarc::cublas::sys as blas;
 use cudarc::cusparse::sys as sp;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 
-use crate::kernel::{mean_var_from_sums, Data, ImplicitKernel, LinOp};
+use crate::kernel::{mean_var_from_sums, Data, ImplicitKernel, ImplicitParts, LinOp};
 use crate::mat::{Mat, MissingScores};
 use crate::preprocess::ColumnScaler;
 use crate::sparse::CsrMat;
@@ -271,41 +273,269 @@ impl GpuMat {
         stream.memcpy_htod(v, &mut d.dx.slice_mut(0..len_in)).expect("upload vector");
         let px = ptr(&d.dx, &stream);
         let py = ptr_mut(&mut d.dy, &stream);
-        match &mut d.storage {
-            Storage::Dense { a } => {
-                let pa = ptr(a, &stream);
-                let (alpha, beta) = (1.0f64, 0.0f64);
-                let op =
-                    if transpose { blas::cublasOperation_t::CUBLAS_OP_T } else { blas::cublasOperation_t::CUBLAS_OP_N };
-                let s = unsafe {
-                    blas::cublasDgemv_v2(
-                        d.blas,
-                        op,
-                        n as i32,
-                        p as i32,
-                        &alpha,
-                        pa as *const f64,
-                        n.max(1) as i32,
-                        px as *const f64,
-                        1,
-                        &beta,
-                        py as *mut f64,
-                        1,
-                    )
-                };
-                assert_eq!(s, blas::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublasDgemv");
-            }
-            Storage::Csr { handle, fwd, tr } => {
-                let m = if transpose { tr } else { fwd };
-                let op = sp::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE;
-                let ws = ptr_mut(&mut m.ws, &stream);
-                unsafe { spmv(*handle, m.descr, op, (px, len_in), (py, len_out), Some(ws)) }.expect("cusparseSpMV");
-            }
-        }
+        product(d, (n, p), transpose, px, py);
         let mut out = vec![0.0; len_out];
         stream.memcpy_dtoh(&d.dy.slice(0..len_out), &mut out).expect("download vector");
         stream.synchronize().expect("CUDA synchronize");
         out
+    }
+}
+
+/// `y = op(X) x` with device pointers (`X` is `n x p`).
+fn product(d: &mut Device, (n, p): (usize, usize), transpose: bool, px: u64, py: u64) {
+    let (len_in, len_out) = if transpose { (n, p) } else { (p, n) };
+    let stream = d.stream.clone();
+    match &mut d.storage {
+        Storage::Dense { a } => {
+            let pa = ptr(a, &stream);
+            let op = if transpose { blas::cublasOperation_t::CUBLAS_OP_T } else { blas::cublasOperation_t::CUBLAS_OP_N };
+            let s = unsafe {
+                blas::cublasDgemv_v2(
+                    d.blas,
+                    op,
+                    n as i32,
+                    p as i32,
+                    &1.0,
+                    pa as *const f64,
+                    n.max(1) as i32,
+                    px as *const f64,
+                    1,
+                    &0.0,
+                    py as *mut f64,
+                    1,
+                )
+            };
+            check(s, "cublasDgemv");
+        }
+        Storage::Csr { handle, fwd, tr } => {
+            let m = if transpose { tr } else { fwd };
+            let op = sp::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE;
+            let ws = ptr_mut(&mut m.ws, &stream);
+            unsafe { spmv(*handle, m.descr, op, (px, len_in), (py, len_out), Some(ws)) }.expect("cusparseSpMV");
+        }
+    }
+}
+
+fn check(s: blas::cublasStatus_t, what: &str) {
+    assert_eq!(s, blas::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "{what}");
+}
+
+/// Lanczos on the device for `E'E` or `EE'` of an implicit kernel
+/// `E = (X - 1 m') S^-1 - T P'` restricted to some rows: the matrix
+/// products, the rank-one corrections, the Krylov basis and its
+/// reorthogonalisation all stay on the GPU; only scalars (and the small
+/// tridiagonal eigenproblem) go to the host. Row-space vectors have the full
+/// `n` entries, zero outside the selected rows.
+struct DevKrylov<'a> {
+    d: &'a mut Device,
+    n: usize,
+    p: usize,
+    row_space: bool,
+    rows: Option<Vec<usize>>,
+    inv: CudaSlice<f64>,
+    /// `inv_scale * mean`.
+    sm: CudaSlice<f64>,
+    /// Ones (length `n`).
+    ones: CudaSlice<f64>,
+    /// Indicator of the selected rows, if not all.
+    mask: Option<CudaSlice<f64>>,
+    /// Deflation scores (`n x k`, zero outside the rows) and loadings
+    /// (`p x k`).
+    t: CudaSlice<f64>,
+    pl: CudaSlice<f64>,
+    k: usize,
+    tmp_p: CudaSlice<f64>,
+    tmp_n: CudaSlice<f64>,
+    /// Coefficients (deflation or basis), length `max(k, 64)`.
+    coef: CudaSlice<f64>,
+}
+
+impl DevKrylov<'_> {
+    fn new<'a>(d: &'a mut Device, (n, p): (usize, usize), parts: &ImplicitParts, row_space: bool) -> Result<DevKrylov<'a>> {
+        let s = d.stream.clone();
+        let up = |v: &[f64]| s.clone_htod(v).map_err(err("upload"));
+        let sm: Vec<f64> = parts.mean.iter().zip(parts.inv_scale).map(|(m, i)| m * i).collect();
+        let k = parts.t.len();
+        let mut t = vec![0.0; n * k.max(1)];
+        for (a, ta) in parts.t.iter().enumerate() {
+            match parts.rows {
+                Some(r) => r.iter().zip(ta).for_each(|(&i, &v)| t[a * n + i] = v),
+                None => t[a * n..(a + 1) * n].copy_from_slice(ta),
+            }
+        }
+        let mut pl = vec![0.0; p * k.max(1)];
+        for (a, pa) in parts.p.iter().enumerate() {
+            pl[a * p..(a + 1) * p].copy_from_slice(pa);
+        }
+        let mask = match parts.rows {
+            Some(r) => {
+                let mut m = vec![0.0; n];
+                r.iter().for_each(|&i| m[i] = 1.0);
+                Some(up(&m)?)
+            }
+            None => None,
+        };
+        Ok(DevKrylov {
+            n,
+            p,
+            row_space,
+            rows: parts.rows.map(|r| r.to_vec()),
+            inv: up(parts.inv_scale)?,
+            sm: up(&sm)?,
+            ones: up(&vec![1.0; n])?,
+            mask,
+            t: up(&t)?,
+            pl: up(&pl)?,
+            k,
+            tmp_p: s.alloc_zeros(p.max(1)).map_err(err("alloc"))?,
+            tmp_n: s.alloc_zeros(n.max(1)).map_err(err("alloc"))?,
+            coef: s.alloc_zeros(k.max(64)).map_err(err("alloc"))?,
+            d,
+        })
+    }
+
+    fn ptr(&self, v: &CudaSlice<f64>) -> u64 {
+        ptr(v, &self.d.stream)
+    }
+
+    fn alloc(&self, len: usize) -> CudaSlice<f64> {
+        self.d.stream.alloc_zeros(len.max(1)).expect("alloc")
+    }
+
+    fn ddot(&self, len: usize, x: u64, y: u64) -> f64 {
+        let mut r = 0.0;
+        check(unsafe { blas::cublasDdot_v2(self.d.blas, len as i32, x as _, 1, y as _, 1, &mut r) }, "cublasDdot");
+        r
+    }
+
+    fn axpy(&self, len: usize, alpha: f64, x: u64, y: u64) {
+        check(unsafe { blas::cublasDaxpy_v2(self.d.blas, len as i32, &alpha, x as _, 1, y as _, 1) }, "cublasDaxpy");
+    }
+
+    /// `y = diag(x) y`.
+    fn diag_mul(&self, len: usize, x: u64, y: u64) {
+        let side = blas::cublasSideMode_t::CUBLAS_SIDE_LEFT;
+        let s = unsafe { blas::cublasDdgmm(self.d.blas, side, len as i32, 1, y as _, len as i32, x as _, 1, y as _, len as i32) };
+        check(s, "cublasDdgmm");
+    }
+
+    /// `y = beta y + alpha op(A) x`, `A` `m x n` column-major.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv(&self, trans: bool, (m, n): (usize, usize), alpha: f64, a: u64, x: u64, beta: f64, y: u64) {
+        let op = if trans { blas::cublasOperation_t::CUBLAS_OP_T } else { blas::cublasOperation_t::CUBLAS_OP_N };
+        let s = unsafe {
+            blas::cublasDgemv_v2(self.d.blas, op, m as i32, n as i32, &alpha, a as _, m.max(1) as i32, x as _, 1, &beta, y as _, 1)
+        };
+        check(s, "cublasDgemv");
+    }
+
+    /// `out (n) = E v`, `v` of length `p`.
+    fn mul(&mut self, v: u64, out: u64) {
+        let (n, p) = (self.n, self.p);
+        let tp = self.ptr(&self.tmp_p);
+        check(unsafe { blas::cublasDcopy_v2(self.d.blas, p as i32, v as _, 1, tp as _, 1) }, "cublasDcopy");
+        self.diag_mul(p, self.ptr(&self.inv), tp);
+        let c = self.ddot(p, self.ptr(&self.sm), v);
+        product(self.d, (n, p), false, tp, out);
+        self.axpy(n, -c, self.ptr(&self.ones), out);
+        if let Some(m) = &self.mask {
+            self.diag_mul(n, self.ptr(m), out);
+        }
+        if self.k > 0 {
+            let cf = self.ptr(&self.coef);
+            self.gemv(true, (p, self.k), 1.0, self.ptr(&self.pl), v, 0.0, cf);
+            self.gemv(false, (n, self.k), -1.0, self.ptr(&self.t), cf, 1.0, out);
+        }
+    }
+
+    /// `out (p) = E'u`, `u` of length `n`, zero outside the rows.
+    fn tmul(&mut self, u: u64, out: u64) {
+        let (n, p) = (self.n, self.p);
+        product(self.d, (n, p), true, u, out);
+        let su = self.ddot(n, self.ptr(&self.ones), u);
+        self.diag_mul(p, self.ptr(&self.inv), out);
+        self.axpy(p, -su, self.ptr(&self.sm), out);
+        if self.k > 0 {
+            let cf = self.ptr(&self.coef);
+            self.gemv(true, (n, self.k), 1.0, self.ptr(&self.t), u, 0.0, cf);
+            self.gemv(false, (p, self.k), -1.0, self.ptr(&self.pl), cf, 1.0, out);
+        }
+    }
+}
+
+impl crate::linalg::Krylov for DevKrylov<'_> {
+    type V = CudaSlice<f64>;
+    type B = CudaSlice<f64>;
+    fn dim(&self) -> usize {
+        if self.row_space {
+            self.rows.as_ref().map_or(self.n, |r| r.len())
+        } else {
+            self.p
+        }
+    }
+    fn load(&mut self, v: &[f64]) -> CudaSlice<f64> {
+        let full = match (&self.rows, self.row_space) {
+            (Some(r), true) => {
+                let mut f = vec![0.0; self.n];
+                r.iter().zip(v).for_each(|(&i, &x)| f[i] = x);
+                f
+            }
+            _ => v.to_vec(),
+        };
+        self.d.stream.clone_htod(&full).expect("upload")
+    }
+    fn store(&mut self, v: &CudaSlice<f64>) -> Vec<f64> {
+        let mut full = vec![0.0; v.len()];
+        self.d.stream.memcpy_dtoh(v, &mut full).expect("download");
+        self.d.stream.synchronize().expect("CUDA synchronize");
+        match (&self.rows, self.row_space) {
+            (Some(r), true) => r.iter().map(|&i| full[i]).collect(),
+            _ => full,
+        }
+    }
+    fn apply(&mut self, v: &CudaSlice<f64>) -> CudaSlice<f64> {
+        let out = if self.row_space { self.alloc(self.n) } else { self.alloc(self.p) };
+        let (pv, po) = (self.ptr(v), self.ptr(&out));
+        if self.row_space {
+            let tp = self.alloc(self.p);
+            let ptp = self.ptr(&tp);
+            self.tmul(pv, ptp);
+            self.mul(ptp, po);
+        } else {
+            let tn = self.ptr(&self.tmp_n);
+            self.mul(pv, tn);
+            self.tmul(tn, po);
+        }
+        out
+    }
+    fn dot(&mut self, a: &CudaSlice<f64>, b: &CudaSlice<f64>) -> f64 {
+        self.ddot(a.len(), self.ptr(a), self.ptr(b))
+    }
+    fn scale(&mut self, v: &mut CudaSlice<f64>, s: f64) {
+        let pv = self.ptr(v);
+        check(unsafe { blas::cublasDscal_v2(self.d.blas, v.len() as i32, &s, pv as _, 1) }, "cublasDscal");
+    }
+    fn basis(&mut self, m: usize) -> CudaSlice<f64> {
+        let len = if self.row_space { self.n } else { self.p };
+        self.alloc(len * m)
+    }
+    fn set(&mut self, b: &mut CudaSlice<f64>, k: usize, v: &CudaSlice<f64>) {
+        let len = v.len() as u64;
+        let dst = self.ptr(b) + k as u64 * len * 8;
+        check(unsafe { blas::cublasDcopy_v2(self.d.blas, len as i32, self.ptr(v) as _, 1, dst as _, 1) }, "cublasDcopy");
+    }
+    fn orthogonalize(&mut self, b: &CudaSlice<f64>, k: usize, w: &mut CudaSlice<f64>) {
+        let len = w.len();
+        let (pb, pw, cf) = (self.ptr(b), self.ptr(w), self.ptr(&self.coef));
+        self.gemv(true, (len, k), 1.0, pb, pw, 0.0, cf);
+        self.gemv(false, (len, k), -1.0, pb, cf, 1.0, pw);
+    }
+    fn combine(&mut self, b: &CudaSlice<f64>, s: &[f64]) -> CudaSlice<f64> {
+        let len = if self.row_space { self.n } else { self.p };
+        let y = self.alloc(len);
+        self.d.stream.memcpy_htod(s, &mut self.coef.slice_mut(0..s.len())).expect("upload");
+        self.gemv(false, (len, s.len()), 1.0, self.ptr(b), self.ptr(&self.coef), 0.0, self.ptr(&y));
+        y
     }
 }
 
@@ -374,6 +604,22 @@ impl LinOp for GpuMat {
             Host::Dense(x) => x.select_rows(rows),
             Host::Sparse(x) => LinOp::rows_dense(x, rows),
         }
+    }
+    fn gram_top_eigvec(
+        &self,
+        parts: &ImplicitParts,
+        row_space: bool,
+        v0: &[f64],
+        tol: f64,
+        max_ops: usize,
+    ) -> Option<(Vec<f64>, usize)> {
+        let (n, p) = (self.inner.n, self.inner.p);
+        if n > i32::MAX as usize || p > i32::MAX as usize {
+            return None;
+        }
+        let mut dev = self.inner.dev.lock().expect("GPU mutex poisoned");
+        let mut kr = DevKrylov::new(&mut dev, (n, p), parts, row_space).ok()?;
+        Some(crate::linalg::lanczos_top_in(&mut kr, v0, tol, max_ops))
     }
 }
 

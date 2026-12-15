@@ -222,13 +222,16 @@ pub(crate) fn nipals_component<K: Kernel>(e: &K, tol: f64, max_iter: usize) -> (
     let (n, m) = (e.nrows(), e.ncols());
     if !e.has_missing() && n.min(m) >= 3 {
         let (dir, ops) = if n <= m {
-            let (u, ops) = crate::linalg::lanczos_top(|u| e.mul(&e.tmul(u)), &t, tol, max_iter);
+            let (u, ops) = e
+                .top_eigvec(true, &t, tol, max_iter)
+                .unwrap_or_else(|| crate::linalg::lanczos_top(|u| e.mul(&e.tmul(u)), &t, tol, max_iter));
             let mut d = e.tmul(&u);
             normalize(&mut d);
             (d, ops)
         } else {
             let v0 = e.tmul(&t);
-            crate::linalg::lanczos_top(|v| e.tmul(&e.mul(v)), &v0, tol, max_iter)
+            e.top_eigvec(false, &v0, tol, max_iter)
+                .unwrap_or_else(|| crate::linalg::lanczos_top(|v| e.tmul(&e.mul(v)), &v0, tol, max_iter))
         };
         if dir.iter().all(|v| v.is_finite()) && dot(&dir, &dir) > 0.0 {
             t = e.mul(&dir);

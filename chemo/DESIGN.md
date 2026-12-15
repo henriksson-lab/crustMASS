@@ -62,7 +62,16 @@ reorthogonalisation, Krylov basis up to 64 vectors, in the smaller of row
 and column space). Lanczos converges with the square root of the gap, and
 the NIPALS loop then stops after an iteration or two at the same fixed point,
 so results are unchanged (`Pca::iterations` counts operator applications).
-With missing values NIPALS is not an eigenproblem and runs as before.
+With missing values NIPALS is not an eigenproblem and runs as before. The
+Ritz pair comes from the tridiagonal matrix by bisection and inverse
+iteration (O(m) per step rather than a dense eigensolver), and the
+reorthogonalisation runs single-threaded below 131072 entries, where thread
+wake-ups cost more than the arithmetic. On the GPU the whole iteration
+stays on the device (`DevKrylov` in `gpu.rs`): centring, scaling and the
+rank-one deflations are applied with cuBLAS around the products, the Krylov
+basis is a device matrix reorthogonalised with two `gemv` per pass, and
+only scalars cross to the host. Row subsets (cross-validation) are handled
+with a row mask.
 
 Dense products without missing values use a vectorised path (column blocks
 in parallel for `Xw`, four-accumulator dot products for `X'u`). The GPU
@@ -72,20 +81,22 @@ SpMV. PCA cross-validation densifies held-out rows in chunks of about
 
 `examples/bench.rs` times PCA and OPLS (`cargo run --release -p
 massrust-chemo --example bench --features cuda`). On a 40-thread machine
-with a Quadro RTX 5000, under other load:
+with a Quadro RTX 5000, under other load (load average 40), so CPU times
+vary by a factor of two between runs:
 
 | data | model | CPU | GPU |
 |---|---|---|---|
-| dense 1000 x 5000 | PCA, 5 components | 0.21 s (105 s before Lanczos and the dense fast path) | 0.13 s |
-| dense 1000 x 5000 | PCA, 3 components, 7-fold CV | 0.69 s | 0.67 s |
-| dense 1000 x 5000 | OPLS 1+2, 7-fold CV | 0.61 s | 0.21 s |
-| sparse 20000 x 20000, 4M nonzeros | PCA, 5 components | 8.3 s | 4.1 s |
-| sparse 20000 x 20000, 4M nonzeros | OPLS 1+2, 7-fold CV | 0.34 s | 0.30 s |
+| dense 1000 x 5000 | PCA, 5 components | 0.35 s (105 s before Lanczos and the dense fast path) | 0.27 s |
+| dense 1000 x 5000 | PCA, 3 components, 7-fold CV | 2.4 s | 0.92 s |
+| dense 1000 x 5000 | OPLS 1+2, 7-fold CV | 1.6 s | 0.21 s |
+| sparse 20000 x 20000, 4M nonzeros | PCA, 5 components | 8-18 s | 0.80 s (7.9 s with Lanczos on the host) |
+| sparse 20000 x 20000, 4M nonzeros | PCA, 3 components, 7-fold CV | 11 s | 8.2 s |
+| sparse 20000 x 20000, 4M nonzeros | OPLS 1+2, 7-fold CV | 0.57 s | 0.22 s |
 
 The sparse PCA components 2-5 are noise with nearly equal eigenvalues
-(4.15, 4.12, 4.08, 4.06) and take 130-290 operator applications each; the
-host-side Lanczos work then dominates on the GPU. Running the whole
-iteration on the device is the next step if that matters.
+(4.15, 4.12, 4.08, 4.06) and take 130-290 operator applications each. With
+cross-validation the time goes to PRESS, which densifies the held-out rows
+on the host.
 
 VST on sparse counts reads features from the transposed CSR matrix (12
 bytes per nonzero, no other copy). Each gene's dispersion maximises the

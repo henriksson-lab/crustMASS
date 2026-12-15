@@ -62,3 +62,26 @@ fn gpu_matches_cpu() {
     let b = O2pls::fit(&gd, &yb, &o2).unwrap();
     assert!((a.r2x - b.r2x).abs() < 1e-9 && (a.q2y.unwrap() - b.q2y.unwrap()).abs() < 1e-9, "O2PLS");
 }
+
+/// Wide data: the device Lanczos works in the row space, also on the row
+/// subsets of cross-validation, with deflation.
+#[test]
+fn gpu_pca_wide_matches_cpu() {
+    let (x, _) = data(30, 90, 3);
+    let gd = match GpuMat::from_dense(&x, 0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let gs = GpuMat::from_sparse(&CsrMat::from_dense(&x).unwrap(), 0).unwrap();
+    let po = PcaOptions { n_components: Some(4), ..Default::default() };
+    let pc = Pca::fit(&x, &po).unwrap();
+    for g in [&gd, &gs] {
+        let p = Pca::fit(g, &po).unwrap();
+        assert!(diff(p.scores.as_slice(), pc.scores.as_slice()) < 1e-8, "PCA scores");
+        assert!(diff(p.loadings.as_slice(), pc.loadings.as_slice()) < 1e-8, "PCA loadings");
+        assert!(diff(&p.q2, &pc.q2) < 1e-8, "PCA Q2");
+    }
+}

@@ -164,6 +164,104 @@ pub fn sym_inverse(a: &Mat) -> Mat {
     out
 }
 
+/// Vector space and operator for [`lanczos_top_in`]: the host or a device.
+pub(crate) trait Krylov {
+    /// A vector of the space.
+    type V;
+    /// A basis of up to `m` vectors.
+    type B;
+    fn dim(&self) -> usize;
+    fn load(&mut self, v: &[f64]) -> Self::V;
+    fn store(&mut self, v: &Self::V) -> Vec<f64>;
+    /// The operator.
+    fn apply(&mut self, v: &Self::V) -> Self::V;
+    fn dot(&mut self, a: &Self::V, b: &Self::V) -> f64;
+    fn scale(&mut self, v: &mut Self::V, s: f64);
+    fn basis(&mut self, m: usize) -> Self::B;
+    /// Set basis vector `k`.
+    fn set(&mut self, b: &mut Self::B, k: usize, v: &Self::V);
+    /// One classical Gram-Schmidt pass against the first `k` basis vectors:
+    /// `w -= B_k B_k'w`.
+    fn orthogonalize(&mut self, b: &Self::B, k: usize, w: &mut Self::V);
+    /// `B s` over the first `s.len()` basis vectors.
+    fn combine(&mut self, b: &Self::B, s: &[f64]) -> Self::V;
+}
+
+/// The host space with operator `op`.
+pub(crate) struct HostKrylov<F: Fn(&[f64]) -> Vec<f64>> {
+    pub op: F,
+    pub dim: usize,
+}
+
+/// Vectors at least this long are processed in parallel.
+const PAR_DIM: usize = 1 << 17;
+
+impl<F: Fn(&[f64]) -> Vec<f64>> Krylov for HostKrylov<F> {
+    type V = Vec<f64>;
+    type B = Vec<Vec<f64>>;
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn load(&mut self, v: &[f64]) -> Vec<f64> {
+        v.to_vec()
+    }
+    fn store(&mut self, v: &Vec<f64>) -> Vec<f64> {
+        v.clone()
+    }
+    fn apply(&mut self, v: &Vec<f64>) -> Vec<f64> {
+        (self.op)(v)
+    }
+    fn dot(&mut self, a: &Vec<f64>, b: &Vec<f64>) -> f64 {
+        dot(a, b)
+    }
+    fn scale(&mut self, v: &mut Vec<f64>, s: f64) {
+        v.iter_mut().for_each(|x| *x *= s);
+    }
+    fn basis(&mut self, m: usize) -> Vec<Vec<f64>> {
+        Vec::with_capacity(m)
+    }
+    fn set(&mut self, b: &mut Vec<Vec<f64>>, k: usize, v: &Vec<f64>) {
+        if k < b.len() {
+            b[k].copy_from_slice(v);
+        } else {
+            b.push(v.clone());
+        }
+    }
+    fn orthogonalize(&mut self, b: &Vec<Vec<f64>>, k: usize, w: &mut Vec<f64>) {
+        let b = &b[..k];
+        if self.dim < PAR_DIM {
+            let c: Vec<f64> = b.iter().map(|q| dot(w, q)).collect();
+            for (q, &cq) in b.iter().zip(&c) {
+                w.iter_mut().zip(q).for_each(|(x, y)| *x -= cq * y);
+            }
+            return;
+        }
+        let c: Vec<f64> = b.par_iter().map(|q| dot(w, q)).collect();
+        w.par_chunks_mut(4096).enumerate().for_each(|(ci, wc)| {
+            let o = ci * 4096;
+            let len = wc.len();
+            for (q, &cq) in b.iter().zip(&c) {
+                wc.iter_mut().zip(&q[o..o + len]).for_each(|(x, y)| *x -= cq * y);
+            }
+        });
+    }
+    fn combine(&mut self, b: &Vec<Vec<f64>>, s: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0; self.dim];
+        let fill = |o: usize, yc: &mut [f64]| {
+            let len = yc.len();
+            for (q, &si) in b.iter().zip(s) {
+                yc.iter_mut().zip(&q[o..o + len]).for_each(|(x, z)| *x += si * z);
+            }
+        };
+        if self.dim < PAR_DIM {
+            fill(0, &mut y);
+        } else {
+            y.par_chunks_mut(4096).enumerate().for_each(|(ci, yc)| fill(ci * 4096, yc));
+        }
+        y
+    }
+}
+
 /// Leading eigenvector of a symmetric positive semi-definite operator by
 /// restarted Lanczos with full reorthogonalisation, starting from `v0`.
 /// Stops when the Ritz residual is below `tol` times the Ritz value, or
@@ -174,77 +272,167 @@ pub fn sym_inverse(a: &Mat) -> Mat {
 /// power method (NIPALS) converges with the gap itself, so it pays off when
 /// leading eigenvalues are close.
 pub(crate) fn lanczos_top(op: impl Fn(&[f64]) -> Vec<f64>, v0: &[f64], tol: f64, max_ops: usize) -> (Vec<f64>, usize) {
-    let dim = v0.len();
+    lanczos_top_in(&mut HostKrylov { op, dim: v0.len() }, v0, tol, max_ops)
+}
+
+/// [`lanczos_top`] in a given space (host or device).
+pub(crate) fn lanczos_top_in<K: Krylov>(sp: &mut K, v0: &[f64], tol: f64, max_ops: usize) -> (Vec<f64>, usize) {
+    let dim = sp.dim();
     // Krylov basis of up to 64 vectors, fewer when they would exceed about
     // 256 MB; a larger basis needs far fewer restarts for close eigenvalues.
     let m_max = (32_000_000 / dim.max(1)).clamp(16, 64).min(dim).max(1);
-    let mut v = v0.to_vec();
-    let nv = norm(&v);
+    let nv = norm(v0);
     if nv == 0.0 {
-        return (v, 0);
+        return (v0.to_vec(), 0);
     }
-    v.iter_mut().for_each(|x| *x /= nv);
+    let mut v = sp.load(v0);
+    sp.scale(&mut v, 1.0 / nv);
+    let mut basis = sp.basis(m_max);
     let mut ops = 0;
     loop {
-        let mut basis = vec![v.clone()];
+        sp.set(&mut basis, 0, &v);
+        let mut len = 1;
         let (mut alpha, mut beta) = (vec![], vec![]);
         let (s, done) = loop {
-            let k = basis.len() - 1;
-            let mut w = op(&basis[k]);
+            let mut w = sp.apply(&v);
             ops += 1;
-            alpha.push(dot(&w, &basis[k]));
-            // Classical Gram-Schmidt, twice, in parallel.
-            for _ in 0..2 {
-                let c: Vec<f64> = basis.par_iter().map(|b| dot(&w, b)).collect();
-                w.par_chunks_mut(4096).enumerate().for_each(|(ci, wc)| {
-                    let o = ci * 4096;
-                    for (b, &cb) in basis.iter().zip(&c) {
-                        let len = wc.len();
-                        wc.iter_mut().zip(&b[o..o + len]).for_each(|(x, y)| *x -= cb * y);
-                    }
-                });
-            }
-            let bn = norm(&w);
+            alpha.push(sp.dot(&w, &v));
+            // Classical Gram-Schmidt, twice.
+            sp.orthogonalize(&basis, len, &mut w);
+            sp.orthogonalize(&basis, len, &mut w);
+            let bn = sp.dot(&w, &w).sqrt();
             beta.push(bn);
-            // Ritz pair of the tridiagonal matrix so far.
+            let (theta, s) = tridiag_top(&alpha, &beta[..alpha.len() - 1]);
             let m = alpha.len();
-            let mut t = Mat::zeros(m, m);
-            for i in 0..m {
-                t.set(i, i, alpha[i]);
-                if i + 1 < m {
-                    t.set(i, i + 1, beta[i]);
-                    t.set(i + 1, i, beta[i]);
-                }
-            }
-            let (vals, vecs) = sym_eigen(&t);
-            let s = vecs.col(0).to_vec();
             let scale = alpha.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
             let invariant = bn <= 1e-14 * scale;
-            let converged = bn * s[m - 1].abs() <= tol * vals[0].abs();
+            let converged = bn * s[m - 1].abs() <= tol * theta.abs();
             if converged || invariant || ops >= max_ops {
                 break (s, true);
             }
-            if basis.len() == m_max {
+            if len == m_max {
                 break (s, false);
             }
-            w.iter_mut().for_each(|x| *x /= bn);
-            basis.push(w);
+            sp.scale(&mut w, 1.0 / bn);
+            sp.set(&mut basis, len, &w);
+            len += 1;
+            v = w;
         };
-        let mut y = vec![0.0; dim];
-        y.par_chunks_mut(4096).enumerate().for_each(|(ci, yc)| {
-            let o = ci * 4096;
-            for (b, &si) in basis.iter().zip(&s) {
-                let len = yc.len();
-                yc.iter_mut().zip(&b[o..o + len]).for_each(|(x, z)| *x += si * z);
-            }
-        });
-        let ny = norm(&y);
-        y.iter_mut().for_each(|x| *x /= ny);
+        let mut y = sp.combine(&basis, &s);
+        let ny = sp.dot(&y, &y).sqrt();
+        sp.scale(&mut y, 1.0 / ny);
         if done {
-            return (y, ops);
+            return (sp.store(&y), ops);
         }
         v = y;
     }
+}
+
+/// Largest eigenvalue and its unit eigenvector of the symmetric tridiagonal
+/// matrix with diagonal `a` and off-diagonal `b`: bisection on the Sturm
+/// count, then inverse iteration.
+pub(crate) fn tridiag_top(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
+    let m = a.len();
+    if m == 1 {
+        return (a[0], vec![1.0]);
+    }
+    // Gershgorin bounds.
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..m {
+        let r = if i > 0 { b[i - 1].abs() } else { 0.0 } + if i + 1 < m { b[i].abs() } else { 0.0 };
+        lo = lo.min(a[i] - r);
+        hi = hi.max(a[i] + r);
+    }
+    let span = hi - lo;
+    let tiny = f64::MIN_POSITIVE.sqrt() * span.max(1e-300);
+    // Number of eigenvalues below x.
+    let below = |x: f64| {
+        let mut c = 0;
+        let mut q = a[0] - x;
+        for i in 0..m {
+            if i > 0 {
+                q = a[i] - x - b[i - 1] * b[i - 1] / q;
+            }
+            if q == 0.0 {
+                q = -tiny;
+            }
+            if q < 0.0 {
+                c += 1;
+            }
+        }
+        c
+    };
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi || hi - lo <= 4.0 * f64::EPSILON * hi.abs().max(lo.abs()) {
+            break;
+        }
+        if below(mid) == m {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let theta = 0.5 * (lo + hi);
+    // Inverse iteration with T - theta I, factored with partial pivoting.
+    let shift = theta + 2.0 * f64::EPSILON * span.max(theta.abs());
+    let mut x = vec![1.0; m];
+    for _ in 0..3 {
+        x = tridiag_solve(a, b, shift, &x, tiny);
+        let n = norm(&x);
+        if !(n.is_finite() && n > 0.0) {
+            x = vec![1.0; m];
+            break;
+        }
+        x.iter_mut().for_each(|v| *v /= n);
+    }
+    (theta, x)
+}
+
+/// Solve `(T - shift I) x = rhs` for symmetric tridiagonal `T` by Gaussian
+/// elimination with partial pivoting.
+fn tridiag_solve(a: &[f64], b: &[f64], shift: f64, rhs: &[f64], tiny: f64) -> Vec<f64> {
+    let m = a.len();
+    let mut d: Vec<f64> = a.iter().map(|v| v - shift).collect();
+    let mut du = b.to_vec();
+    let mut dl = b.to_vec();
+    let mut du2 = vec![0.0; m];
+    let mut r = rhs.to_vec();
+    for i in 0..m - 1 {
+        if d[i].abs() >= dl[i].abs() {
+            if d[i] == 0.0 {
+                d[i] = tiny;
+            }
+            let f = dl[i] / d[i];
+            dl[i] = f;
+            d[i + 1] -= f * du[i];
+            r[i + 1] -= f * r[i];
+        } else {
+            let f = d[i] / dl[i];
+            d[i] = dl[i];
+            let tmp = d[i + 1];
+            d[i + 1] = du[i] - f * tmp;
+            if i + 2 < m {
+                du2[i] = du[i + 1];
+                du[i + 1] = -f * du2[i];
+            }
+            du[i] = tmp;
+            r.swap(i, i + 1);
+            r[i + 1] -= f * r[i];
+        }
+    }
+    if d[m - 1] == 0.0 {
+        d[m - 1] = tiny;
+    }
+    let mut x = vec![0.0; m];
+    x[m - 1] = r[m - 1] / d[m - 1];
+    if m >= 2 {
+        x[m - 2] = (r[m - 2] - du[m - 2] * x[m - 1]) / d[m - 2];
+    }
+    for i in (0..m.saturating_sub(2)).rev() {
+        x[i] = (r[i] - du[i] * x[i + 1] - du2[i] * x[i + 2]) / d[i];
+    }
+    x
 }
 
 #[cfg(test)]
@@ -272,6 +460,34 @@ mod tests {
         let c = dot(&v, q.col(0)).abs();
         assert!((c - 1.0).abs() < 1e-12, "cos = {c}");
         assert!(ops < 200, "{ops} operator applications");
+    }
+
+    #[test]
+    fn tridiagonal_top_eigenpair() {
+        let mut r = crate::stats::Rng::new(9);
+        for m in [1usize, 2, 3, 7, 40] {
+            for case in 0..3 {
+                let a: Vec<f64> = (0..m).map(|_| if case == 2 { 1.0 } else { r.normal() }).collect();
+                let b: Vec<f64> = (0..m.saturating_sub(1))
+                    .map(|i| if case == 1 && i % 3 == 0 { 0.0 } else { 1e-3f64.max(r.uniform()) })
+                    .collect();
+                let mut t = Mat::zeros(m, m);
+                for i in 0..m {
+                    t.set(i, i, a[i]);
+                    if i + 1 < m {
+                        t.set(i, i + 1, b[i]);
+                        t.set(i + 1, i, b[i]);
+                    }
+                }
+                let (vals, _) = sym_eigen(&t);
+                let (theta, x) = tridiag_top(&a, &b);
+                assert!((theta - vals[0]).abs() < 1e-12 * (1.0 + vals[0].abs()), "m={m} case={case}");
+                // Residual of the eigenpair.
+                let tx = t.matmul(&Mat::from_column(&x));
+                let res: f64 = (0..m).map(|i| (tx.get(i, 0) - theta * x[i]).powi(2)).sum::<f64>().sqrt();
+                assert!(res < 1e-9 * (1.0 + theta.abs()), "m={m} case={case} residual {res}");
+            }
+        }
     }
 
     #[test]
