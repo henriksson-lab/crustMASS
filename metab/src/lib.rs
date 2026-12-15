@@ -10,8 +10,9 @@
 //! 5. [`recal`]: per-run m/z recalibration from calibrant ions;
 //! 6. [`align`]: alignment across runs and gap filling.
 //!
-//! Annotation: [`library`] (MassBank and MSP), [`entropy`] (spectral
-//! entropy similarity and Flash entropy search), [`annotate`] with
+//! Annotation: [`library`] (MassBank, MSP, GNPS and MoNA JSON via
+//! [`json`]), [`entropy`] (spectral entropy similarity and Flash entropy
+//! search), [`annotate`] with
 //! target-decoy q-values ([`decoy`]); molecular
 //! formulas from mass, isotopes and MS2: [`formula`], [`formula_score`].
 
@@ -23,6 +24,7 @@ pub mod decoy;
 pub mod features;
 pub mod formula;
 pub mod formula_score;
+pub mod json;
 pub mod library;
 pub mod peaks;
 pub mod recal;
