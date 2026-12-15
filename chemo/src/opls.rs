@@ -441,6 +441,25 @@ impl Opls {
         Self::fit_dummy(x, y, classes, opts)
     }
 
+    /// OPLS effect projections (OPLS-EP; Jonsson et al. 2015) for paired
+    /// designs: `diff` holds one row per pair, the difference between the
+    /// two conditions (see [`crate::multilevel::paired_differences`]). The
+    /// model is fitted against `y = 1` with neither X nor y centred, so the
+    /// predictive component describes the effect common to all pairs; X is
+    /// scaled as `opts.scaling` without centring ([`Scaling::uncentred`]).
+    /// Each pair is one observation, so cross-validation leaves out whole
+    /// pairs. Test significance with
+    /// [`crate::validation::permutation_test_ep`].
+    pub fn fit_ep<D: Data>(diff: &D, opts: &OplsOptions) -> Result<Opls> {
+        let o = OplsOptions {
+            scaling: opts.scaling.uncentred(),
+            y_scaling: Scaling::None,
+            n_pred: Some(1),
+            ..opts.clone()
+        };
+        Self::fit_multi(diff, &Mat::from_column(&vec![1.0; diff.nrows()]), &o)
+    }
+
     fn fit_dummy<D: Data>(x: &D, y: Mat, classes: Vec<String>, opts: &OplsOptions) -> Result<Opls> {
         let mut m = Self::fit_multi(x, &y, opts)?;
         m.classes = Some(classes);

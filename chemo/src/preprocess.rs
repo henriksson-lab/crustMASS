@@ -29,6 +29,28 @@ pub enum Scaling {
     /// Centring and division by the standard deviation (unit variance, UV).
     #[default]
     UnitVariance,
+    /// Division by the standard deviation without centring, for data whose
+    /// origin is meaningful, such as paired differences in OPLS-EP.
+    UnitVarianceUncentred,
+    /// Division by the square root of the standard deviation without
+    /// centring.
+    ParetoUncentred,
+}
+
+impl Scaling {
+    /// Whether columns are centred.
+    pub fn centres(self) -> bool {
+        !matches!(self, Scaling::None | Scaling::UnitVarianceUncentred | Scaling::ParetoUncentred)
+    }
+
+    /// The same scaling without centring.
+    pub fn uncentred(self) -> Scaling {
+        match self {
+            Scaling::Center | Scaling::None => Scaling::None,
+            Scaling::Pareto | Scaling::ParetoUncentred => Scaling::ParetoUncentred,
+            Scaling::UnitVariance | Scaling::UnitVarianceUncentred => Scaling::UnitVarianceUncentred,
+        }
+    }
 }
 
 /// Fitted column centring and scaling: `(x - mean) / scale`.
@@ -36,7 +58,7 @@ pub enum Scaling {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColumnScaler {
     pub scaling: Scaling,
-    /// Column means (zeros for [`Scaling::None`]).
+    /// Column means (zeros for scalings without centring).
     pub mean: Vec<f64>,
     /// Column standard deviations (`n - 1` denominator), whatever the scaling.
     pub sd: Vec<f64>,
@@ -66,13 +88,13 @@ impl ColumnScaler {
                 let ok = s * s >= ZERO_VARIANCE && s.is_finite();
                 match scaling {
                     Scaling::None | Scaling::Center => 1.0,
-                    Scaling::Pareto if ok => s.sqrt(),
-                    Scaling::UnitVariance if ok => s,
+                    Scaling::Pareto | Scaling::ParetoUncentred if ok => s.sqrt(),
+                    Scaling::UnitVariance | Scaling::UnitVarianceUncentred if ok => s,
                     _ => 1.0,
                 }
             })
             .collect();
-        if scaling == Scaling::None {
+        if !scaling.centres() {
             mean.iter_mut().for_each(|m| *m = 0.0);
         }
         // A column with no observed value cannot be centred; leave it at 0.
@@ -80,9 +102,9 @@ impl ColumnScaler {
         ColumnScaler { scaling, mean, sd, scale }
     }
 
-    /// Whether the columns are centred (all scalings except `None`).
+    /// Whether the columns are centred.
     pub fn centred(&self) -> bool {
-        self.scaling != Scaling::None
+        self.scaling.centres()
     }
 
     pub fn transform(&self, x: &Mat) -> Result<Mat> {

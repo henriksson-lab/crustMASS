@@ -21,6 +21,7 @@ so it can be split out later. See ROADMAP.md, workstream D.
 | `o2pls` | O2PLS: the simultaneous algorithm (as OmicsPLS) and the sequential Trygg-Wold one; joint, X-orthogonal and Y-orthogonal parts, inner relations, both-way prediction, R2/Q2 per part. Wide blocks use a subspace-iteration SVD of `X'Y` without forming it. |
 | `multiblock` | MB-PCA and MB-PLS (concatenated block-scaled blocks; super weights, block weights, block scores, block importance), hierarchical models (base PCA/PLS per block, top PCA/PLS on their scores). |
 | `batch` | Batch evolution models (Wold 1998): observation-level PLS against maturity, per-batch score/DModX trajectories on a common maturity grid, control bands, monitoring of new batches, batch-level models on unfolded trajectories. |
+| `multilevel` | Paired and repeated-measures designs: within-subject matrix, cross-validation segments by subject, multilevel PLS-DA/OPLS-DA (Westerhuis 2010) with permutations restricted to subjects, paired differences for OPLS-EP (`Opls::fit_ep`, Jonsson 2015) with a sign-flip permutation test. |
 | `diagnostics` | `LatentModel` (implemented by PCA, PLS and OPLS): Hotelling T2 and its F-based limit and ellipse, DModX (normalised, with SIMCA's correction factor) and its limit, R2 per variable, score/T2/residual contributions, projection of new rows. |
 | `jackknife` | Jack-knife standard errors and t-intervals (`G - 1` degrees of freedom) for coefficients (scaled or original units), loadings and VIP of PLS and OPLS, from the models refitted without each CV segment (kept during the fit); centred on the full model (Martens and Martens 2000, default) or the segment mean (Tukey). |
 | `validation` | Permutation tests for R2Y and Q2 (p-values, SIMCA intercepts), CV-ANOVA, confusion matrices. |
@@ -205,6 +206,22 @@ Where we deliberately differ from ropls:
   scores (multiblock reports scores of undeflated blocks; we keep both
   conventions) to 1e-6.
 
+## Paired designs
+
+Multilevel models remove each subject's mean and fit the within-subject
+matrix; cross-validation then leaves out whole subjects (interleaved or
+contiguous segment counts become segments of subjects) and permutation tests
+exchange labels only within subjects, since otherwise a held-out sample's
+partner, centred on the same mean, leaks into training. OPLS-EP fits the
+paired differences against `y = 1` without centring X or y, with X scaled
+by `Scaling::UnitVarianceUncentred` (or `ParetoUncentred`); its permutation
+test flips the signs of random pairs. No open reference implements either
+with SIMCA's conventions, so `tests/multilevel.rs` checks exact identities:
+with unit-variance scaling the OPLS-EP predictive weights are proportional to
+the paired t-statistics, and with centring only the multilevel PLS-DA weight
+is the mean paired difference. The R wrapper is expected to map formula
+terms such as `| subject` onto `multilevel::Subjects`.
+
 ## Batch models
 
 No open implementation of batch evolution models exists to compare with
@@ -227,6 +244,8 @@ matrix unfolds component-major.
 - O2PLS: Trygg and Wold 2003; el Bouhaddani et al. 2018 (OmicsPLS).
 - Multiblock: Westerhuis, Kourti and MacGregor 1998.
 - Batch evolution: Wold et al. 1998.
+- Multilevel PLS-DA: Westerhuis et al. 2010, Metabolomics 6:119. OPLS-EP:
+  Jonsson et al. 2015, Metabolomics 11:1667.
 - Jack-knife: Efron and Gong 1983; Martens and Martens 2000.
 - CV-ANOVA: Eriksson, Trygg and Wold 2008. Permutation p-values: Phipson and
   Smyth 2010.

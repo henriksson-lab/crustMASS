@@ -4,7 +4,8 @@
 //!   imputation; DESeq2-style variance stabilisation for counts ([`vst`]).
 //! - Models: [`Pca`], [`Pls`] (PLS-DA), [`Opls`] (OPLS-DA), [`O2pls`],
 //!   multiblock and hierarchical models ([`multiblock`]) and batch evolution
-//!   models ([`batch`]), all with cross-validation.
+//!   models ([`batch`]), all with cross-validation; multilevel models and
+//!   OPLS-EP for paired designs ([`multilevel`], [`Opls::fit_ep`]).
 //! - Diagnostics ([`diagnostics`]): Hotelling T2 with its ellipse, DModX,
 //!   contributions, S-plot, VIP; validation ([`validation`]): permutation
 //!   tests and CV-ANOVA; jack-knife intervals ([`jackknife`]).
@@ -185,6 +186,7 @@ pub mod kernel;
 pub mod linalg;
 pub mod mat;
 pub mod multiblock;
+pub mod multilevel;
 pub mod o2pls;
 pub mod opls;
 pub mod pca;
