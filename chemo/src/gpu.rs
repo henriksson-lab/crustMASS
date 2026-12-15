@@ -163,6 +163,9 @@ impl GpuMat {
         if x.has_missing() {
             return Err(ChemoError::Param("GPU matrices cannot hold missing values".into()));
         }
+        if x.as_slice().iter().any(|v| v.is_infinite()) {
+            return Err(ChemoError::Domain("X has infinite values".into()));
+        }
         let (n, p) = (x.nrows(), x.ncols());
         let (stream, handle, dx, dy) = Self::device(n, p, device)?;
         let a = stream.clone_htod(x.as_slice()).map_err(err("upload"))?;

@@ -181,6 +181,9 @@ impl Data for Mat {
         (0..Mat::ncols(self)).map(|j| crate::preprocess::mean_var(self.col(j))).unzip()
     }
     fn kernel(&self, scaler: &ColumnScaler, missing: MissingScores) -> Result<DenseKernel> {
+        if self.as_slice().iter().any(|v| v.is_infinite()) {
+            return Err(crate::ChemoError::Domain("X has infinite values (use NaN for missing values)".into()));
+        }
         Ok(DenseKernel::new(scaler.transform(self)?, missing))
     }
     fn rows_dense(&self, idx: &[usize]) -> Mat {

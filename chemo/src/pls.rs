@@ -216,8 +216,8 @@ impl Pls {
         if y.nrows() != n {
             return Err(ChemoError::Shape(format!("X has {n} rows but Y has {}", y.nrows())));
         }
-        if y.ncols() == 0 || y.has_missing() {
-            return Err(ChemoError::Param("Y must have at least one column and no missing values".into()));
+        if y.ncols() == 0 || y.as_slice().iter().any(|v| !v.is_finite()) {
+            return Err(ChemoError::Param("Y must have at least one column and only finite values".into()));
         }
         if n < 3 || p < 1 {
             return Err(ChemoError::Shape(format!("PLS needs at least 3 rows and 1 column, got {n} x {p}")));
@@ -225,6 +225,9 @@ impl Pls {
         let y_scaler = ColumnScaler::fit(y, opts.y_scaling);
         let k0 = x.kernel(&x_scaler, opts.missing)?;
         let ys = y_scaler.transform(y)?;
+        if ys.sum_sq() <= 0.0 {
+            return Err(ChemoError::Param("Y has no variance".into()));
+        }
         let max_rank = (n - 1).min(p);
         let (target, auto) = match opts.n_components {
             Some(a) if a == 0 || a > max_rank => {

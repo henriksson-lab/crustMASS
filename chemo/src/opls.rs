@@ -344,8 +344,8 @@ impl Opls {
         if y.ncols() == 0 {
             return Err(ChemoError::Shape("Y has no columns".into()));
         }
-        if y.has_missing() {
-            return Err(ChemoError::Param("Y must not have missing values".into()));
+        if y.as_slice().iter().any(|v| !v.is_finite()) {
+            return Err(ChemoError::Param("Y must have only finite values".into()));
         }
         if n < 3 || p < 1 {
             return Err(ChemoError::Shape(format!("OPLS needs at least 3 rows and 1 column, got {n} x {p}")));
