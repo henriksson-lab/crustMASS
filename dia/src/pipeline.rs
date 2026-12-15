@@ -53,6 +53,8 @@ pub struct SearchParams {
     /// best score so far.
     pub mlp_self_rounds: usize,
     pub self_train_fdr: f32,
+    /// Rescore with feature `explained_fraction` after a first scoring.
+    pub explained: bool,
     pub initial_score: InitialScore,
 }
 
@@ -80,6 +82,7 @@ impl Default for SearchParams {
             mlp_seed: 1,
             mlp_self_rounds: 2,
             self_train_fdr: 0.05,
+            explained: false,
             initial_score: InitialScore::Combined,
         }
     }
@@ -668,10 +671,73 @@ pub fn search(run: &DiaRun, lib: &Library, sl: &SpecLib, p: &SearchParams) -> (C
     }
 
     let all: Vec<usize> = (0..lib.precursors.len()).collect();
-    let cands = extract(run, lib, sl, &windows, &all, &cal, p, cycle, false);
+    let mut cands = extract(run, lib, sl, &windows, &all, &cal, p, cycle, false);
     info!("main pass: {} candidates", cands.len());
-    let res = score(&cands, lib, p);
+    let mut res = score(&cands, lib, p);
+    if p.explained {
+        explained(&mut cands, &res, lib, sl, &windows, p, cal.ppm);
+        res = score(&cands, lib, p);
+    }
     (cal, res)
+}
+
+/// Feature `explained_fraction`: the predicted-intensity-weighted fraction
+/// of a candidate's selection fragments that are also fragments of a
+/// confident identification (q <= 1%, another precursor and not its
+/// target-decoy partner) in the same isolation window with its apex within
+/// a peak width in retention time (and mobility). Chance matches of absent
+/// precursors often borrow the fragments of a co-eluting peptide.
+fn explained(cands: &mut [Scored], res: &[PrecursorResult], lib: &Library, sl: &SpecLib, windows: &[Option<u32>], p: &SearchParams, ppm: f32) {
+    let k = features::NAMES.iter().position(|n| *n == "explained_fraction").unwrap();
+    let ids: std::collections::HashMap<u32, f32> = res.iter().filter(|r| !r.decoy && r.q <= 0.01).map(|r| (r.precursor, r.rt)).collect();
+    // identifications per window, sorted by apex retention time
+    let n_win = windows.iter().flatten().max().map_or(0, |w| *w as usize + 1);
+    let mut by_win: Vec<Vec<(f32, Option<f32>, u32, Vec<f32>)>> = vec![Vec::new(); n_win];
+    for c in cands.iter() {
+        if ids.get(&c.precursor) == Some(&c.features.rt) {
+            if let Some(w) = windows[c.precursor as usize] {
+                let (mz, _) = selection_fragments(sl, c.precursor as usize, p.top_k);
+                by_win[w as usize].push((c.features.rt, c.features.mobility, c.precursor, mz));
+            }
+        }
+    }
+    for v in &mut by_win {
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.dedup_by_key(|e| e.2);
+    }
+    let rt_w = p.selection.fwhm;
+    let pair = |i: u32| lib.precursors[i as usize].target.unwrap_or(i);
+    cands.par_iter_mut().for_each(|c| {
+        let Some(w) = windows[c.precursor as usize] else { return };
+        let v = &by_win[w as usize];
+        let lo = v.partition_point(|e| e.0 < c.features.rt - rt_w);
+        let me = pair(c.precursor);
+        let near: Vec<&Vec<f32>> = v[lo..]
+            .iter()
+            .take_while(|e| e.0 <= c.features.rt + rt_w)
+            .filter(|e| pair(e.2) != me)
+            .filter(|e| match (e.1, c.features.mobility) {
+                (Some(a), Some(b)) => (a - b).abs() <= p.im_fwhm,
+                _ => true,
+            })
+            .map(|e| &e.3)
+            .collect();
+        if near.is_empty() {
+            return;
+        }
+        let (mz, int) = selection_fragments(sl, c.precursor as usize, p.top_k);
+        let total: f32 = int.iter().sum();
+        let shared: f32 = mz
+            .iter()
+            .zip(&int)
+            .filter(|(m, _)| near.iter().any(|f| f.iter().any(|g| (g - *m).abs() <= *m * ppm * 1e-6)))
+            .map(|(_, i)| i)
+            .sum();
+     
+        if total > 0.0 {
+            c.features.values[k] = shared / total;
+        }
+    });
 }
 
 /// The observed retention time and fragment intensities of a passing

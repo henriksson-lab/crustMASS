@@ -36,6 +36,21 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Predict the spectra, retention times and mobilities of an existing
+    /// library again, e.g. for another instrument or collision energy.
+    Repredict {
+        lib: PathBuf,
+        #[arg(long, env = "MASSDIA_PEPTDEEP")]
+        models: PathBuf,
+        /// Instrument as peptdeep knows it (Lumos, QE, timsTOF, ...).
+        #[arg(long, default_value = "Lumos")]
+        instrument: String,
+        /// Normalised collision energy.
+        #[arg(long, default_value_t = 25.0)]
+        nce: f32,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Merge an extra predicted library (e.g. entrapment proteins) into a
     /// library, leaving out peptides already in it (I read as L).
     Merge {
@@ -70,6 +85,13 @@ enum Command {
         /// Write the predicted library here.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Instrument as peptdeep knows it (Lumos, QE, timsTOF, ...):
+        /// Lumos suits Orbitrap and Astral, timsTOF timsTOF.
+        #[arg(long, default_value = "Lumos")]
+        instrument: String,
+        /// Normalised collision energy (25 for Lumos, 30 for timsTOF).
+        #[arg(long, default_value_t = 25.0)]
+        nce: f32,
     },
     /// Search a DIA run with a predicted library.
     Search {
@@ -103,6 +125,10 @@ enum Command {
         /// score so far (0: off).
         #[arg(long, default_value_t = 2)]
         mlp_self_rounds: usize,
+        /// Rescore with the fraction of fragments explained by co-eluting
+        /// identifications (feature `explained_fraction`).
+        #[arg(long)]
+        explained: bool,
         /// Score the semi-supervised rounds start from.
         #[arg(long, value_enum, default_value_t = pipeline::InitialScore::Combined)]
         initial_score: pipeline::InitialScore,
@@ -136,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = std::fs::read(&path)?;
             let proteins = fasta::read(BufReader::new(&bytes[..]))?;
             let lp = library::LibraryParams::default();
-            let sp = speclib::SpecLibParams::default();
+            let sp = speclib::SpecLibParams { nce, ..Default::default() };
             let mut lib = library::build(&proteins, &lp);
             if let Some(n) = limit {
                 // keep whole target-decoy pairs
@@ -144,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let len = lib.precursors.len();
                 lib.precursors.retain(|p| p.target.map_or(true, |t| (t as usize) < len));
             }
-            let model = predict::PeptDeep::load(&models, &lib.modifications, "Lumos")?;
+            let model = predict::PeptDeep::load(&models, &lib.modifications, &instrument)?;
             let t = std::time::Instant::now();
             let sl = speclib::predict(&lib, &model, &sp)?;
             let secs = t.elapsed().as_secs_f64();
@@ -157,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sl.frag_mz.len()
             );
             if let Some(out) = out {
-                let key = format!("fasta {} {:016x}; {lp:?}; {sp:?}; limit {limit:?}; models {}", bytes.len(), fnv1a(&bytes), models.display());
+                let key = format!("fasta {} {:016x}; {lp:?}; {sp:?}; limit {limit:?}; models {} {instrument}", bytes.len(), fnv1a(&bytes), models.display());
                 speclib::Cached { key, library: lib, speclib: sl }.save(&out)?;
                 println!("written {}", out.display());
             }
@@ -167,6 +193,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let s = c.subset(|t| massrust_dia::mlp::Rng::new(t as u64 ^ 0x5eed).next_u64() % every == 0);
             println!("{} of {} precursors", s.library.precursors.len(), c.library.precursors.len());
             s.save(&out)?;
+        }
+        Command::Repredict { lib, models, instrument, nce, out } => {
+            let c = speclib::Cached::load(&lib)?;
+            let model = predict::PeptDeep::load(&models, &c.library.modifications, &instrument)?;
+            let sp = speclib::SpecLibParams { nce, ..Default::default() };
+            let t = std::time::Instant::now();
+            let sl = speclib::predict(&c.library, &model, &sp)?;
+            println!("{} precursors predicted in {:.1} s ({instrument}, NCE {nce})", c.library.precursors.len(), t.elapsed().as_secs_f64());
+            let key = format!("{}; repredicted {instrument} NCE {nce}", c.key);
+            speclib::Cached { key, library: c.library, speclib: sl }.save(&out)?;
         }
         Command::Merge { lib, extra, out } => {
             let a = speclib::Cached::load(&lib)?;
@@ -201,13 +237,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let per_run: Vec<usize> = (0..runs.len()).map(|j| precs.iter().filter(|p| p.quantity[j].is_some()).count()).collect();
             println!("{} precursors (per run {:?}), {} protein groups at 1% FDR", precs.len(), per_run, prots.iter().filter(|g| g.q <= 0.01).count());
         }
-        Command::Search { raw, lib, out, rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, mlp_self_rounds, initial_score, no_mlp } => {
+        Command::Search { raw, lib, out, rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, mlp_self_rounds, explained, initial_score, no_mlp } => {
             let t = std::time::Instant::now();
             let cached = speclib::Cached::load(&lib)?;
             log::info!("library: {} precursors, loaded in {:.1} s", cached.library.precursors.len(), t.elapsed().as_secs_f64());
             let run = run::DiaRun::open(&raw)?;
             log::info!("run: {}", run.summary());
-            let (cal, res) = pipeline::search(&run, &cached.library, &cached.speclib, &pipeline::SearchParams { rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, mlp_self_rounds, initial_score, mlp: !no_mlp, ..Default::default() });
+            let (cal, res) = pipeline::search(&run, &cached.library, &cached.speclib, &pipeline::SearchParams { rt_factor, rt_ridge, mlp_train, mlp_hidden, mlp_ensemble, mlp_seed, mlp_self_rounds, explained: !explained, initial_score, mlp: !no_mlp, ..Default::default() });
             let lib = &cached.library;
             let mut w = std::io::BufWriter::new(File::create(&out)?);
             use std::io::Write;

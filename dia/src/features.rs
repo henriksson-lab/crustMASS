@@ -31,6 +31,7 @@ pub const NAMES: &[&str] = &[
     "length",
     "rank",
     "rt",
+    "explained_fraction",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +303,8 @@ pub fn compute(
             // where in the gradient: chance matches are denser in crowded
             // regions (e.g. early elution of short peptides)
             rt,
+            // filled in after a first scoring (`pipeline::explained`)
+            0.0,
         ],
         rt,
         quantity,
