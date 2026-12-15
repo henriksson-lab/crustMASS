@@ -214,6 +214,28 @@ pub(crate) fn nipals_component<K: Kernel>(e: &K, tol: f64, max_iter: usize) -> (
     let mut t = e.mul(&unit);
     let mut p = vec![0.0; e.ncols()];
     let mut iter = 0;
+    // Without missing values NIPALS is the power method on E'E; a Lanczos
+    // start puts it at its fixed point, so it stops after an iteration or two
+    // with the same result, also when leading eigenvalues are close. Work in
+    // the smaller of the row and column spaces. Each operator application
+    // counts as one iteration.
+    let (n, m) = (e.nrows(), e.ncols());
+    if !e.has_missing() && n.min(m) >= 3 {
+        let (dir, ops) = if n <= m {
+            let (u, ops) = crate::linalg::lanczos_top(|u| e.mul(&e.tmul(u)), &t, tol, max_iter);
+            let mut d = e.tmul(&u);
+            normalize(&mut d);
+            (d, ops)
+        } else {
+            let v0 = e.tmul(&t);
+            crate::linalg::lanczos_top(|v| e.tmul(&e.mul(v)), &v0, tol, max_iter)
+        };
+        if dir.iter().all(|v| v.is_finite()) && dot(&dir, &dir) > 0.0 {
+            t = e.mul(&dir);
+            iter = ops;
+        }
+    }
+    let max_iter = max_iter.max(iter + 2);
     while iter < max_iter {
         iter += 1;
         p = e.tmul_scaled(&t);
@@ -242,29 +264,34 @@ fn pca_press<K: Kernel>(e: &K, splits: &[(Vec<usize>, Vec<usize>)], groups: usiz
         .par_iter()
         .map(|(train, test)| {
             let (_, pl, _) = nipals_component(&e.select_rows(train), opts.tol, opts.max_iter);
-            let xt = e.dense_rows(test);
+            // Held-out rows in chunks of about 32 MB, so sparse or GPU data are
+            // never densified whole.
+            let chunk = (4_000_000 / p.max(1)).max(1);
             let mut press = 0.0;
-            for i in 0..xt.nrows() {
-                // Per group: sums over observed j of p_j x_j and p_j^2.
-                let mut px = vec![0.0; groups];
-                let mut pp = vec![0.0; groups];
-                for j in 0..p {
-                    let v = xt.get(i, j);
-                    if !v.is_nan() {
-                        px[group_of[j]] += pl[j] * v;
-                        pp[group_of[j]] += pl[j] * pl[j];
+            for rows in test.chunks(chunk) {
+                let xt = e.dense_rows(rows);
+                for i in 0..xt.nrows() {
+                    // Per group: sums over observed j of p_j x_j and p_j^2.
+                    let mut px = vec![0.0; groups];
+                    let mut pp = vec![0.0; groups];
+                    for j in 0..p {
+                        let v = xt.get(i, j);
+                        if !v.is_nan() {
+                            px[group_of[j]] += pl[j] * v;
+                            pp[group_of[j]] += pl[j] * pl[j];
+                        }
                     }
-                }
-                let (spx, spp): (f64, f64) = (px.iter().sum(), pp.iter().sum());
-                for j in 0..p {
-                    let v = xt.get(i, j);
-                    if v.is_nan() {
-                        continue;
+                    let (spx, spp): (f64, f64) = (px.iter().sum(), pp.iter().sum());
+                    for j in 0..p {
+                        let v = xt.get(i, j);
+                        if v.is_nan() {
+                            continue;
+                        }
+                        let g = group_of[j];
+                        let den = spp - pp[g];
+                        let t = if den > 1e-12 { (spx - px[g]) / den } else { 0.0 };
+                        press += (v - t * pl[j]).powi(2);
                     }
-                    let g = group_of[j];
-                    let den = spp - pp[g];
-                    let t = if den > 1e-12 { (spx - px[g]) / den } else { 0.0 };
-                    press += (v - t * pl[j]).powi(2);
                 }
             }
             press

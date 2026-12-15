@@ -2,7 +2,9 @@
 //! orthonormalisation. Meant for matrices whose smaller side is the number of
 //! components, not for the data matrix itself.
 
-use crate::mat::{dot, Mat};
+use rayon::prelude::*;
+
+use crate::mat::{dot, norm, Mat};
 
 /// Eigendecomposition of a symmetric matrix by cyclic Jacobi rotations.
 /// Returns eigenvalues in decreasing order and the eigenvectors as columns.
@@ -162,9 +164,115 @@ pub fn sym_inverse(a: &Mat) -> Mat {
     out
 }
 
+/// Leading eigenvector of a symmetric positive semi-definite operator by
+/// restarted Lanczos with full reorthogonalisation, starting from `v0`.
+/// Stops when the Ritz residual is below `tol` times the Ritz value, or
+/// after `max_ops` applications of `op`. Returns the unit eigenvector and
+/// the number of applications.
+///
+/// It converges with the square root of the relative eigengap, where the
+/// power method (NIPALS) converges with the gap itself, so it pays off when
+/// leading eigenvalues are close.
+pub(crate) fn lanczos_top(op: impl Fn(&[f64]) -> Vec<f64>, v0: &[f64], tol: f64, max_ops: usize) -> (Vec<f64>, usize) {
+    let dim = v0.len();
+    // Krylov basis of up to 64 vectors, fewer when they would exceed about
+    // 256 MB; a larger basis needs far fewer restarts for close eigenvalues.
+    let m_max = (32_000_000 / dim.max(1)).clamp(16, 64).min(dim).max(1);
+    let mut v = v0.to_vec();
+    let nv = norm(&v);
+    if nv == 0.0 {
+        return (v, 0);
+    }
+    v.iter_mut().for_each(|x| *x /= nv);
+    let mut ops = 0;
+    loop {
+        let mut basis = vec![v.clone()];
+        let (mut alpha, mut beta) = (vec![], vec![]);
+        let (s, done) = loop {
+            let k = basis.len() - 1;
+            let mut w = op(&basis[k]);
+            ops += 1;
+            alpha.push(dot(&w, &basis[k]));
+            // Classical Gram-Schmidt, twice, in parallel.
+            for _ in 0..2 {
+                let c: Vec<f64> = basis.par_iter().map(|b| dot(&w, b)).collect();
+                w.par_chunks_mut(4096).enumerate().for_each(|(ci, wc)| {
+                    let o = ci * 4096;
+                    for (b, &cb) in basis.iter().zip(&c) {
+                        let len = wc.len();
+                        wc.iter_mut().zip(&b[o..o + len]).for_each(|(x, y)| *x -= cb * y);
+                    }
+                });
+            }
+            let bn = norm(&w);
+            beta.push(bn);
+            // Ritz pair of the tridiagonal matrix so far.
+            let m = alpha.len();
+            let mut t = Mat::zeros(m, m);
+            for i in 0..m {
+                t.set(i, i, alpha[i]);
+                if i + 1 < m {
+                    t.set(i, i + 1, beta[i]);
+                    t.set(i + 1, i, beta[i]);
+                }
+            }
+            let (vals, vecs) = sym_eigen(&t);
+            let s = vecs.col(0).to_vec();
+            let scale = alpha.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+            let invariant = bn <= 1e-14 * scale;
+            let converged = bn * s[m - 1].abs() <= tol * vals[0].abs();
+            if converged || invariant || ops >= max_ops {
+                break (s, true);
+            }
+            if basis.len() == m_max {
+                break (s, false);
+            }
+            w.iter_mut().for_each(|x| *x /= bn);
+            basis.push(w);
+        };
+        let mut y = vec![0.0; dim];
+        y.par_chunks_mut(4096).enumerate().for_each(|(ci, yc)| {
+            let o = ci * 4096;
+            for (b, &si) in basis.iter().zip(&s) {
+                let len = yc.len();
+                yc.iter_mut().zip(&b[o..o + len]).for_each(|(x, z)| *x += si * z);
+            }
+        });
+        let ny = norm(&y);
+        y.iter_mut().for_each(|x| *x /= ny);
+        if done {
+            return (y, ops);
+        }
+        v = y;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lanczos_finds_the_leading_eigenvector_with_close_eigenvalues() {
+        // A = Q diag(d) Q' with d_1 / d_2 = 1.01: the power method would need
+        // thousands of iterations.
+        let n = 60;
+        let mut r = crate::stats::Rng::new(3);
+        let g = Mat::from_col_major(n, n, (0..n * n).map(|_| r.normal()).collect()).unwrap();
+        let (_, q) = sym_eigen(&g.transpose().matmul(&g));
+        let d: Vec<f64> = (0..n).map(|i| if i == 0 { 10.1 } else { 10.0 / i as f64 }).collect();
+        let mut a = Mat::zeros(n, n);
+        for i in 0..n {
+            for j in 0..n {
+                a.set(i, j, (0..n).map(|k| q.get(i, k) * d[k] * q.get(j, k)).sum());
+            }
+        }
+        let op = |v: &[f64]| a.matmul(&Mat::from_column(v)).col(0).to_vec();
+        let v0 = vec![1.0; n];
+        let (v, ops) = lanczos_top(op, &v0, 1e-12, 10_000);
+        let c = dot(&v, q.col(0)).abs();
+        assert!((c - 1.0).abs() < 1e-12, "cos = {c}");
+        assert!(ops < 200, "{ops} operator applications");
+    }
 
     #[test]
     fn eigen_and_svd() {

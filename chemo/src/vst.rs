@@ -158,7 +158,11 @@ fn size_factors<C: Counts>(c: &C, method: SizeFactors) -> Result<Vec<f64>> {
     if let Some(i) = sf.iter().position(|s| !(s.is_finite() && *s > 0.0)) {
         return Err(ChemoError::Domain(format!(
             "size factor of sample {i} is undefined{}",
-            if method == SizeFactors::MedianRatio { " (no gene without zeros? try SizeFactors::PosCounts)" } else { "" }
+            if method == SizeFactors::MedianRatio {
+                " (no gene without zeros? try SizeFactors::PosCounts)"
+            } else {
+                ""
+            }
         )));
     }
     Ok(sf)

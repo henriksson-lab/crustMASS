@@ -110,3 +110,11 @@ fn discriminant_classes() {
     let pls = Pls::fit_da(&x, &three, &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
     assert_eq!(pls.y_weights.nrows(), 3);
 }
+
+#[test]
+fn sparse_transpose() {
+    let x = chemo::CsrMat::from_triplets(3, 4, &[(0, 1, 2.0), (0, 3, -1.0), (2, 0, 5.0), (2, 1, 0.5)]).unwrap();
+    let t = x.transpose();
+    assert_eq!(t.to_dense(), x.to_dense().transpose());
+    assert_eq!(t.transpose().to_dense(), x.to_dense());
+}

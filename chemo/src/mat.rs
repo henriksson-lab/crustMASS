@@ -264,6 +264,43 @@ pub(crate) fn x_w(x: &Mat, w: &[f64], mode: MissingScores) -> Vec<f64> {
     out
 }
 
+/// `Xw` for a matrix without missing values: column blocks in parallel,
+/// each accumulating `sum_j w_j x_j` into its own vector.
+pub(crate) fn x_w_complete(x: &Mat, w: &[f64]) -> Vec<f64> {
+    let n = x.nrows;
+    let block = (x.ncols / (4 * rayon::current_num_threads())).clamp(16, 1024);
+    x.data
+        .par_chunks(n.max(1) * block)
+        .zip(w.par_chunks(block))
+        .fold(
+            || vec![0.0; n],
+            |mut acc, (cols, wb)| {
+                for (col, &wj) in cols.chunks_exact(n.max(1)).zip(wb) {
+                    for (a, &v) in acc.iter_mut().zip(col) {
+                        *a += v * wj;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![0.0; n],
+            |mut a, b| {
+                a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
+                a
+            },
+        )
+}
+
+/// `X'u` for a matrix without missing values.
+pub(crate) fn xt_u_complete(x: &Mat, u: &[f64]) -> Vec<f64> {
+    let n = x.nrows;
+    if n == 0 {
+        return vec![0.0; x.ncols];
+    }
+    x.data.par_chunks(n).with_min_len(16).map(|col| dot(col, u)).collect()
+}
+
 /// `X -= t p'`, leaving missing entries missing.
 pub(crate) fn deflate(x: &mut Mat, t: &[f64], p: &[f64]) {
     let n = x.nrows;
@@ -291,8 +328,19 @@ pub(crate) fn outer_sum_sq(x: &Mat, t: &[f64], p: &[f64]) -> f64 {
     s
 }
 
+/// Dot product with four accumulators, so that it vectorises.
 pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut s = [0.0; 4];
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
+    let tail: f64 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.iter().zip(cb) {
+        for k in 0..4 {
+            s[k] += x[k] * y[k];
+        }
+    }
+    (s[0] + s[1]) + (s[2] + s[3]) + tail
 }
 
 pub(crate) fn norm(a: &[f64]) -> f64 {

@@ -126,6 +126,30 @@ impl CsrMat {
         &self.inner.values
     }
 
+    /// The transpose, as a CSR matrix (`ncols x nrows`).
+    pub fn transpose(&self) -> CsrMat {
+        let a = &self.inner;
+        let mut indptr = vec![0usize; a.ncols + 1];
+        for &j in &a.indices {
+            indptr[j as usize + 1] += 1;
+        }
+        for j in 0..a.ncols {
+            indptr[j + 1] += indptr[j];
+        }
+        let mut next = indptr.clone();
+        let mut indices = vec![0u32; a.indices.len()];
+        let mut values = vec![0.0; a.values.len()];
+        for i in 0..a.nrows {
+            for k in a.indptr[i]..a.indptr[i + 1] {
+                let j = a.indices[k] as usize;
+                indices[next[j]] = i as u32;
+                values[next[j]] = a.values[k];
+                next[j] += 1;
+            }
+        }
+        CsrMat { inner: Arc::new(Inner { nrows: a.ncols, ncols: a.nrows, indptr, indices, values }) }
+    }
+
     pub fn to_dense(&self) -> Mat {
         LinOp::rows_dense(self, &(0..self.inner.nrows).collect::<Vec<_>>())
     }

@@ -49,6 +49,41 @@ kernel.
 model, CV result and diagnostic; `tests/gpu.rs` does the same for the GPU
 (`cargo test -p massrust-chemo --features cuda`; it skips without a device).
 
+## Performance
+
+NIPALS is the power method on `E'E`, so it needs many iterations when the
+leading eigenvalues are close (1500 for one component of a 1000 x 5000
+matrix with eigenvalues 860 and 789). Without missing values each PCA
+component is therefore started from a Lanczos estimate (restarted, full
+reorthogonalisation, Krylov basis up to 64 vectors, in the smaller of row
+and column space). Lanczos converges with the square root of the gap, and
+the NIPALS loop then stops after an iteration or two at the same fixed point,
+so results are unchanged (`Pca::iterations` counts operator applications).
+With missing values NIPALS is not an eigenproblem and runs as before.
+
+Dense products without missing values use a vectorised path (column blocks
+in parallel for `Xw`, four-accumulator dot products for `X'u`). The GPU
+keeps a sparse matrix and its transpose, so both products are forward
+SpMV. PCA cross-validation densifies held-out rows in chunks of about
+32 MB.
+
+`examples/bench.rs` times PCA and OPLS (`cargo run --release -p
+massrust-chemo --example bench --features cuda`). On a 40-thread machine
+with a Quadro RTX 5000, under other load:
+
+| data | model | CPU | GPU |
+|---|---|---|---|
+| dense 1000 x 5000 | PCA, 5 components | 0.21 s (105 s before Lanczos and the dense fast path) | 0.13 s |
+| dense 1000 x 5000 | PCA, 3 components, 7-fold CV | 0.69 s | 0.67 s |
+| dense 1000 x 5000 | OPLS 1+2, 7-fold CV | 0.61 s | 0.21 s |
+| sparse 20000 x 20000, 4M nonzeros | PCA, 5 components | 8.3 s | 4.1 s |
+| sparse 20000 x 20000, 4M nonzeros | OPLS 1+2, 7-fold CV | 0.34 s | 0.30 s |
+
+The sparse PCA components 2-5 are noise with nearly equal eigenvalues
+(4.15, 4.12, 4.08, 4.06) and take 130-290 operator applications each; the
+host-side Lanczos work then dominates on the GPU. Running the whole
+iteration on the device is the next step if that matters.
+
 ## Saving models
 
 With the `serde` feature every fitted model, its options and the result types

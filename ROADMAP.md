@@ -8,7 +8,7 @@ Status as of 2026-12-14. Gap numbers refer to `OPEN_SOURCE_GAPS.md`.
 |---|---|---|---|
 | A. DIA engine | `dia/` | 1, 9 | Active. Astral and QE competitive with DIA-NN; timsTOF behind at low prevalence. |
 | B. Metabolomics LC-MS annotation | `metab/` | 2, 3 | Feature finding, recalibration, alignment (on par with OpenMS, ahead of asari on MTBLS733), entropy library search with curated MassBank, decoy q-values, formula ranking. Next: isomer-aware FDR, adduct-group formulas, open fingerprint model (B5). |
-| C. Readers: SCIEX and mzPeak | `mzdata/` (fork) | 4 | To start. |
+| C. Readers: SCIEX and mzPeak | `mzdata/` (fork) | 4 | Implemented. Native SCIEX, point and chunked mzPeak export, and reference comparisons across the native vendor readers. |
 | D. Multivariate statistics (SIMCA-like) | `chemo/` | - | Done. All items below; checked against ropls, DESeq2, OmicsPLS, multiblock. |
 
 Out of scope for now: the GUI (gap 6), GC-MS (7), biopharma (8), MS imaging (10)
@@ -51,11 +51,20 @@ with known standards.
 
 ## C. Readers (`mzdata/`)
 
-1. SCIEX .wiff and .wiff2, clean-room from file structure and public
-   documentation only. Validate against msconvert mzML of the same files.
-2. An mzPeak (Parquet) writer and reader.
-3. Validation harness: every native reader compared with a reference export
-   (peaks, RT, precursor, mobility).
+1. Native SCIEX `.wiff` and `.wiff2`. Supported modes include TOF,
+   scheduled MRM-HR, quadrupole product-ion profiles, SIM, and nominal-mass MRM.
+   Verified against vendor exports on real multi-sample files, including the
+   ten-sample Analyst Enolase run and 67 SCIEX OS training injections. A
+   synthetic archive exercised scan offsets above 4 GiB.
+2. mzPeak reads point and chunk layouts, including delta, Numpress, and grid
+   encodings. It writes point tables and lossless chunk tables for sorted
+   signals. Deconvoluted peaks are stored as m/z, intensity, and charge.
+   Auxiliary arrays, ion mobility, wavelength spectra, and imaging positions
+   survive round trips.
+3. The [validation manifest](validation/readers.tsv) includes Thermo, SCIEX,
+   Agilent MassHunter, Agilent ChemStation, Waters, Shimadzu, and Bruker
+   BAF, TSF, and TDF. The ChemStation reference uses an independent Rainbow
+   decode of the MetaboLights acquisition.
 
 ## D. Multivariate statistics (`chemo/`)
 

@@ -70,13 +70,19 @@ fn models_roundtrip() {
     assert_eq!(da.predict_class(&xn).unwrap(), back.predict_class(&xn).unwrap());
 
     let (x2, _) = data(40, 6, 3);
-    let o2 = O2pls::fit(&x, &x2, &O2plsOptions { n_joint: 1, n_x_ortho: 1, n_y_ortho: 0, ..Default::default() }).unwrap();
+    let o2 =
+        O2pls::fit(&x, &x2, &O2plsOptions { n_joint: 1, n_x_ortho: 1, n_y_ortho: 0, ..Default::default() }).unwrap();
     let back = roundtrip(&o2);
     assert_eq!(o2.predict_y(&xn).unwrap(), back.predict_y(&xn).unwrap());
 
     let blocks = vec![x.clone(), x2.clone()];
-    let mb = MbPls::fit(&blocks, &ym, BlockWeight::SqrtVariables, &PlsOptions { n_components: Some(2), ..Default::default() })
-        .unwrap();
+    let mb = MbPls::fit(
+        &blocks,
+        &ym,
+        BlockWeight::SqrtVariables,
+        &PlsOptions { n_components: Some(2), ..Default::default() },
+    )
+    .unwrap();
     let back = roundtrip(&mb);
     assert_eq!(mb.predict(&blocks).unwrap(), back.predict(&blocks).unwrap());
 

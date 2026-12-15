@@ -10,6 +10,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use rayon::prelude::*;
+
 use cudarc::cublas::sys as blas;
 use cudarc::cusparse::sys as sp;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
@@ -28,15 +30,22 @@ enum Storage {
     Dense {
         a: CudaSlice<f64>,
     },
+    /// `X` and `X'` both as CSR, so that both products are forward SpMV
+    /// (the transposed SpMV of cuSPARSE is several times slower).
     Csr {
         handle: sp::cusparseHandle_t,
-        descr: sp::cusparseSpMatDescr_t,
-        _values: CudaSlice<f64>,
-        _cols: CudaSlice<i32>,
-        _rows: CudaSlice<i32>,
-        ws_fwd: CudaSlice<u8>,
-        ws_tr: CudaSlice<u8>,
+        fwd: DevCsr,
+        tr: DevCsr,
     },
+}
+
+/// A CSR matrix on the device with its SpMV workspace.
+struct DevCsr {
+    descr: sp::cusparseSpMatDescr_t,
+    _values: CudaSlice<f64>,
+    _cols: CudaSlice<i32>,
+    _rows: CudaSlice<i32>,
+    ws: CudaSlice<u8>,
 }
 
 struct Device {
@@ -53,8 +62,9 @@ unsafe impl Send for Device {}
 impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
-            if let Storage::Csr { handle, descr, .. } = &self.storage {
-                sp::cusparseDestroySpMat(*descr);
+            if let Storage::Csr { handle, fwd, tr } = &self.storage {
+                sp::cusparseDestroySpMat(fwd.descr);
+                sp::cusparseDestroySpMat(tr.descr);
                 sp::cusparseDestroy(*handle);
             }
             blas::cublasDestroy_v2(self.blas);
@@ -173,33 +183,54 @@ impl GpuMat {
         Ok(GpuMat { inner: Arc::new(Inner { n, p, host: Host::Dense(x.clone()), dev: Mutex::new(dev) }) })
     }
 
-    /// Upload a sparse matrix to GPU `device`.
+    /// Upload a sparse matrix to GPU `device` (with its transpose: twice the
+    /// device memory of the matrix).
     pub fn from_sparse(x: &CsrMat, device: usize) -> Result<GpuMat> {
         let (n, p) = (LinOp::nrows(x), LinOp::ncols(x));
-        if x.nnz() > i32::MAX as usize || p > i32::MAX as usize {
+        if x.nnz() > i32::MAX as usize || p > i32::MAX as usize || n > i32::MAX as usize {
             return Err(ChemoError::Param("matrix too large for 32-bit cuSPARSE indices".into()));
         }
         let (stream, handle, mut dx, mut dy) = Self::device(n, p, device)?;
+        let sh = cudarc::cusparse::result::create().map_err(err("cusparseCreate"))?;
+        let s = unsafe { sp::cusparseSetStream(sh, stream.cu_stream() as _) };
+        if s != sp::cusparseStatus_t::CUSPARSE_STATUS_SUCCESS {
+            unsafe { sp::cusparseDestroy(sh) };
+            return Err(ChemoError::Backend(format!("cusparseSetStream: {s:?}")));
+        }
+        let (px, py) = (ptr_mut(&mut dx, &stream), ptr_mut(&mut dy, &stream));
+        let fwd = Self::upload_csr(&stream, sh, x, (px, py));
+        let tr = fwd.and_then(|f| Ok((f, Self::upload_csr(&stream, sh, &x.transpose(), (px, py))?)));
+        let (fwd, tr) = match tr {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { sp::cusparseDestroy(sh) };
+                return Err(e);
+            }
+        };
+        let storage = Storage::Csr { handle: sh, fwd, tr };
+        let dev = Device { stream, blas: handle, storage, dx, dy };
+        Ok(GpuMat { inner: Arc::new(Inner { n, p, host: Host::Sparse(x.clone()), dev: Mutex::new(dev) }) })
+    }
+
+    /// Upload one CSR matrix and size its forward SpMV workspace, using the
+    /// vector buffers `(px, py)` for the size query.
+    fn upload_csr(stream: &Arc<CudaStream>, sh: sp::cusparseHandle_t, x: &CsrMat, bufs: (u64, u64)) -> Result<DevCsr> {
+        let (n, p) = (LinOp::nrows(x), LinOp::ncols(x));
         let rows: Vec<i32> = x.indptr().iter().map(|&v| v as i32).collect();
         let cols: Vec<i32> = x.indices().iter().map(|&v| v as i32).collect();
         let d_rows = stream.clone_htod(&rows).map_err(err("upload"))?;
         let d_cols = stream.clone_htod(&cols).map_err(err("upload"))?;
         let d_vals = stream.clone_htod(x.values()).map_err(err("upload"))?;
-        let sh = cudarc::cusparse::result::create().map_err(err("cusparseCreate"))?;
         let descr = unsafe {
-            let s = sp::cusparseSetStream(sh, stream.cu_stream() as _);
-            if s != sp::cusparseStatus_t::CUSPARSE_STATUS_SUCCESS {
-                return Err(ChemoError::Backend(format!("cusparseSetStream: {s:?}")));
-            }
             let mut d = std::mem::MaybeUninit::uninit();
             let s = sp::cusparseCreateCsr(
                 d.as_mut_ptr(),
                 n as i64,
                 p as i64,
                 x.nnz() as i64,
-                ptr(&d_rows, &stream) as *mut _,
-                ptr(&d_cols, &stream) as *mut _,
-                ptr(&d_vals, &stream) as *mut _,
+                ptr(&d_rows, stream) as *mut _,
+                ptr(&d_cols, stream) as *mut _,
+                ptr(&d_vals, stream) as *mut _,
                 sp::cusparseIndexType_t::CUSPARSE_INDEX_32I,
                 sp::cusparseIndexType_t::CUSPARSE_INDEX_32I,
                 sp::cusparseIndexBase_t::CUSPARSE_INDEX_BASE_ZERO,
@@ -210,20 +241,23 @@ impl GpuMat {
             }
             d.assume_init()
         };
-        let (px, py) = (ptr_mut(&mut dx, &stream), ptr_mut(&mut dy, &stream));
         let op_n = sp::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE;
-        let op_t = sp::cusparseOperation_t::CUSPARSE_OPERATION_TRANSPOSE;
-        let (wf, wt) = unsafe {
-            (
-                spmv(sh, descr, op_n, (px, p), (py, n), None).map_err(err("SpMV buffer"))?,
-                spmv(sh, descr, op_t, (px, n), (py, p), None).map_err(err("SpMV buffer"))?,
-            )
+        let size = unsafe { spmv(sh, descr, op_n, (bufs.0, p), (bufs.1, n), None) };
+        let size = match size {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { sp::cusparseDestroySpMat(descr) };
+                return Err(ChemoError::Backend(format!("SpMV buffer: {e:?}")));
+            }
         };
-        let ws_fwd = stream.alloc_zeros::<u8>(wf.max(1)).map_err(err("alloc"))?;
-        let ws_tr = stream.alloc_zeros::<u8>(wt.max(1)).map_err(err("alloc"))?;
-        let storage = Storage::Csr { handle: sh, descr, _values: d_vals, _cols: d_cols, _rows: d_rows, ws_fwd, ws_tr };
-        let dev = Device { stream, blas: handle, storage, dx, dy };
-        Ok(GpuMat { inner: Arc::new(Inner { n, p, host: Host::Sparse(x.clone()), dev: Mutex::new(dev) }) })
+        let ws = match stream.alloc_zeros::<u8>(size.max(1)) {
+            Ok(w) => w,
+            Err(e) => {
+                unsafe { sp::cusparseDestroySpMat(descr) };
+                return Err(ChemoError::Backend(format!("alloc: {e:?}")));
+            }
+        };
+        Ok(DevCsr { descr, _values: d_vals, _cols: d_cols, _rows: d_rows, ws })
     }
 
     /// `y = op(X) v` on the device.
@@ -261,14 +295,11 @@ impl GpuMat {
                 };
                 assert_eq!(s, blas::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublasDgemv");
             }
-            Storage::Csr { handle, descr, ws_fwd, ws_tr, .. } => {
-                let op = if transpose {
-                    sp::cusparseOperation_t::CUSPARSE_OPERATION_TRANSPOSE
-                } else {
-                    sp::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE
-                };
-                let ws = if transpose { ptr_mut(ws_tr, &stream) } else { ptr_mut(ws_fwd, &stream) };
-                unsafe { spmv(*handle, *descr, op, (px, len_in), (py, len_out), Some(ws)) }.expect("cusparseSpMV");
+            Storage::Csr { handle, fwd, tr } => {
+                let m = if transpose { tr } else { fwd };
+                let op = sp::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE;
+                let ws = ptr_mut(&mut m.ws, &stream);
+                unsafe { spmv(*handle, m.descr, op, (px, len_in), (py, len_out), Some(ws)) }.expect("cusparseSpMV");
             }
         }
         let mut out = vec![0.0; len_out];
@@ -294,7 +325,24 @@ impl LinOp for GpuMat {
     fn row_sum_sq_weighted(&self, wts: &[f64]) -> Vec<f64> {
         match &self.inner.host {
             Host::Dense(x) => {
-                (0..x.nrows()).map(|i| (0..x.ncols()).map(|j| wts[j] * x.get(i, j).powi(2)).sum()).collect()
+                let n = x.nrows();
+                (0..x.ncols())
+                    .into_par_iter()
+                    .with_min_len(64)
+                    .fold(
+                        || vec![0.0; n],
+                        |mut acc, j| {
+                            acc.iter_mut().zip(x.col(j)).for_each(|(a, v)| *a += wts[j] * v * v);
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || vec![0.0; n],
+                        |mut a, b| {
+                            a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
+                            a
+                        },
+                    )
             }
             Host::Sparse(x) => x.row_sum_sq_weighted(wts),
         }
@@ -311,6 +359,7 @@ impl LinOp for GpuMat {
                     }
                 };
                 (0..x.ncols())
+                    .into_par_iter()
                     .map(|j| {
                         let c = x.col(j);
                         r.iter().fold((0.0, 0.0), |(a, b), &i| (a + c[i], b + c[i] * c[i]))

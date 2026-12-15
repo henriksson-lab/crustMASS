@@ -7,8 +7,8 @@
 use chemo::multiblock::BlockWeight;
 use chemo::stats::Rng;
 use chemo::{
-    ChemoError, CsrMat, Folds, LatentModel, Mat, MbPca, MbPls, O2pls, O2plsOptions, Opls, OplsOptions, Pca, PcaOptions, Pls,
-    PlsOptions, SizeFactors, Vst,
+    ChemoError, CsrMat, Folds, LatentModel, Mat, MbPca, MbPls, O2pls, O2plsOptions, Opls, OplsOptions, Pca, PcaOptions,
+    Pls, PlsOptions, SizeFactors, Vst,
 };
 
 fn data(n: usize, p: usize, seed: u64) -> (Mat, Vec<f64>) {

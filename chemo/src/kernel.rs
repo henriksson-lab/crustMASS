@@ -56,6 +56,10 @@ pub trait Kernel: Clone + Send + Sync {
     fn col_observed(&self) -> Vec<usize> {
         vec![self.nrows(); self.ncols()]
     }
+    /// Whether `E` has missing values (only dense kernels can).
+    fn has_missing(&self) -> bool {
+        false
+    }
     /// The kernel restricted to the given rows (deflations included).
     fn select_rows(&self, idx: &[usize]) -> Self;
     /// The given rows of `E` as a dense matrix.
@@ -104,9 +108,16 @@ impl Kernel for DenseKernel {
         self.x.ncols()
     }
     fn mul(&self, w: &[f64]) -> Vec<f64> {
-        mat::x_w(&self.x, w, self.mode)
+        if self.missing {
+            mat::x_w(&self.x, w, self.mode)
+        } else {
+            mat::x_w_complete(&self.x, w)
+        }
     }
     fn tmul(&self, u: &[f64]) -> Vec<f64> {
+        if !self.missing {
+            return mat::xt_u_complete(&self.x, u);
+        }
         (0..self.x.ncols())
             .into_par_iter()
             .with_min_len(64)
@@ -114,7 +125,15 @@ impl Kernel for DenseKernel {
             .collect()
     }
     fn tmul_scaled(&self, u: &[f64]) -> Vec<f64> {
-        mat::xt_u_scaled(&self.x, u)
+        if self.missing {
+            mat::xt_u_scaled(&self.x, u)
+        } else {
+            let uu = dot(u, u);
+            mat::xt_u_complete(&self.x, u).into_iter().map(|v| if uu > 0.0 { v / uu } else { 0.0 }).collect()
+        }
+    }
+    fn has_missing(&self) -> bool {
+        self.missing
     }
     fn deflate(&mut self, t: &[f64], p: &[f64]) {
         mat::deflate(&mut self.x, t, p);
@@ -128,21 +147,32 @@ impl Kernel for DenseKernel {
         }
     }
     fn sum_sq(&self) -> f64 {
-        self.x.sum_sq()
+        self.col_sum_sq().iter().sum()
     }
     fn row_sum_sq(&self) -> Vec<f64> {
-        let mut r = vec![0.0; self.x.nrows()];
-        for j in 0..self.x.ncols() {
-            for (ri, &v) in r.iter_mut().zip(self.x.col(j)) {
-                if !v.is_nan() {
-                    *ri += v * v;
-                }
-            }
-        }
-        r
+        let n = self.x.nrows();
+        (0..self.x.ncols())
+            .into_par_iter()
+            .with_min_len(64)
+            .fold(
+                || vec![0.0; n],
+                |mut r, j| {
+                    for (ri, &v) in r.iter_mut().zip(self.x.col(j)) {
+                        if !v.is_nan() {
+                            *ri += v * v;
+                        }
+                    }
+                    r
+                },
+            )
+            .reduce(|| vec![0.0; n], add_vecs)
     }
     fn col_sum_sq(&self) -> Vec<f64> {
-        (0..self.x.ncols()).map(|j| self.x.col(j).iter().filter(|v| !v.is_nan()).map(|v| v * v).sum()).collect()
+        (0..self.x.ncols())
+            .into_par_iter()
+            .with_min_len(64)
+            .map(|j| self.x.col(j).iter().filter(|v| !v.is_nan()).map(|v| v * v).sum())
+            .collect()
     }
     fn row_observed(&self) -> Vec<usize> {
         if !self.missing {
@@ -403,6 +433,11 @@ impl<L: LinOp> Kernel for ImplicitKernel<L> {
         }
         m
     }
+}
+
+fn add_vecs(mut a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
+    a
 }
 
 /// Column means and variances from column sums and sums of squares.

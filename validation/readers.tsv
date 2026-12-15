@@ -12,3 +12,28 @@ sciex_tripletof6600_dda	sciex/pride/PXD084067/240508_2404S12_C2.wiff	sciex/ref/p
 sciex_tripletof5600_dda	sciex/pride/PXD015129/naive_esp_f28.wiff	sciex/ref/pride/PXD015129/naive_esp_f28_wiff/naive_esp_f28-Wang 20140226 S 37.mzML	
 sciex_zenotof7600_swath	sciex/pride/PXD075041/230203_plasmaE.coli_5min_HA_14.wiff	sciex/ref/pride/PXD075041/230203_plasmaE_coli_5min_HA_14_wiff/230203_plasmaE.coli_5min_HA_14-500ngplasma_E.coli_5min.mzML	
 sciex_zenotof7600_ead	sciex/pride/PXD078479/Trufonigra_V_RAT.wiff	sciex/ref/pride/PXD078479/Trufonigra_V_RAT_wiff/SN_250129_Trufonigra_V_RAT_1-15.mzML	
+sciex_wiff2_zenotof7600_swath	sciex/pride/PXD075041/230203_plasmaE.coli_5min_HA_14.wiff2	sciex/ref/pride/PXD075041/230203_plasmaE_coli_5min_HA_14_wiff2/230203_plasmaE.coli_5min_HA_14-500ngplasma_E.coli_5min.mzML
+sciex_wiff2_zenotof7600_dda	sciex/pride/PXD078479/Trufonigra_V_RAT.wiff2	sciex/ref/pride/PXD078479/Trufonigra_V_RAT_wiff2/SN_250129_Trufonigra_V_RAT_1-15.mzML
+sciex_wiff2_zenotof7600_ead_subset	sciex/pwiz/7600ZenoTOFMSMS_EAD_TestData.wiff2	sciex/pwiz/7600ZenoTOFMSMS_EAD_TestData-S1.mzML
+sciex_qtrap6500_mrm	sciex/pwiz/PressureTrace1.wiff	sciex/pwiz/PressureTrace1-6500SysSuit1269.mzML
+sciex_wiff2_qtrap_product_ion_sim	sciex/pwiz/ACO-CE-DKTGKN_2-332-Positive-2026-10-21-10-20-43.wiff2	sciex/pwiz/ACO-CE-DKTGKN_2-332-Positive-2026-10-21-10-20-43-Optimization Sample.mzML
+# SCIEX Documentation and Sample Data ZIP. Extract the training acquisitions into
+# sciex-training/ and export the companion .wiff via vendor msconvert into
+# sciex-training-legacy-reference/ under READER_DATA.
+sciex_wiff2_training_mrm_first	sciex-training/Basic Quant.wiff2	sciex-training-legacy-reference/Basic Quant-Solvent.mzML	--int-rel 0
+sciex_wiff2_training_mrm_last	sciex-training/Basic Quant.wiff2	sciex-training-legacy-reference/Basic Quant-Blank (3).mzML	--int-rel 0 --chrom-sample 22
+# MassIVE MSV000095995. Native files and the vendor WIFF2 profile export.
+sciex_wiff2_zenotof7600_mrmhr	sciex-mrmhr/20240826_RNAseB_Reduced_50ngul_1ul_MRM_03.wiff2	sciex-mrmhr-reference/20240826_RNAseB_Reduced_50ngul_1ul_MRM_03.mzML
+# ProteoWizard vendor-reader fixtures (vendor/ paths below).
+agilent_masshunter_ms	vendor/Agilent/TOFsulfasMS4GHzDualMode+DADSpectra+UVSignal272-NoProfile.d	vendor/Agilent/TOFsulfasMS4GHzDualMode+DADSpectra+UVSignal272-NoProfile.mzML	--ms-only
+waters_mse	vendor/Waters/MSe_Short.raw	vendor/Waters/MSe_Short.mzML
+shimadzu_qtof	vendor/Shimadzu/10nmol_Negative_MS_ID_ON_055.lcd	vendor/Shimadzu/10nmol_Negative_MS_ID_ON_055.mzML	--no-chrom
+shimadzu_mrm	vendor/Shimadzu/20140312_六mix_column_1 (scheduled) 一个试.lcd	vendor/Shimadzu/20140312_六mix_column_1 (scheduled) 一个试.mzML	--omit-chrom TIC
+bruker_tsf_profile	vendor/Bruker/20percLaser_100fold_1_0_H6_MS.d	vendor/Bruker/20percLaser_100fold_1_0_H6_MS.mzML
+bruker_baf_profile	vendor/Reader_Bruker_Test.data/CsI_Pos_0_G1_000003.d	vendor/Reader_Bruker_Test.data/CsI_Pos_0_G1_000003.mzML
+bruker_tdf_diapasef	mzdata/test/data/diaPASEF.d	mzdata/test/data/diaPASEF.mzML	--match index --sort-points --no-scan-mobility --no-chrom
+sciex_analyst_sim	sciex/pwiz/50uMpyrone-8uL-01.wiff	sciex/ref/profile/50uMpyrone-8uL-01-024.mzML
+# The older Enolase vendor export omits some of the stored zero values.
+sciex_analyst_mrm_tenth	sciex/pwiz/Enolase_repeats_AQv1.4.2.wiff	sciex/ref/profile/Enolase_repeats_AQv1.4.2-20070918_En_10.mzML	--chrom-sample 10 --sparse-srm
+# MetaboLights MTBLS75. Generate the independent mzML with chemstation_reference.py.
+chemstation_mt_bls75	vendor/x_FSFA_HL_GC_O7C_1.D	vendor/chemstation-ref/MTBLS75.mzML	--match index --no-chrom --nonzero-peaks
