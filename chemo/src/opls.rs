@@ -337,7 +337,16 @@ impl Opls {
 
     /// Fit OPLS of several responses (the columns of `y`).
     pub fn fit_multi<D: Data>(x: &D, y: &Mat, opts: &OplsOptions) -> Result<Opls> {
+        Self::fit_multi_with_scaler(x, y, ColumnScaler::fit_data(x, opts.scaling), opts)
+    }
+
+    /// Fit with a given X scaler instead of `opts.scaling` (used for
+    /// block-weighted multiblock models). Cross-validation keeps it fixed.
+    pub fn fit_multi_with_scaler<D: Data>(x: &D, y: &Mat, x_scaler: ColumnScaler, opts: &OplsOptions) -> Result<Opls> {
         let (n, p) = (x.nrows(), x.ncols());
+        if x_scaler.mean.len() != p {
+            return Err(ChemoError::Shape("scaler and matrix differ in columns".into()));
+        }
         if y.nrows() != n {
             return Err(ChemoError::Shape(format!("X has {n} rows but Y has {}", y.nrows())));
         }
@@ -351,7 +360,6 @@ impl Opls {
             return Err(ChemoError::Shape(format!("OPLS needs at least 3 rows and 1 column, got {n} x {p}")));
         }
         let max_rank = (n - 1).min(p);
-        let x_scaler = ColumnScaler::fit_data(x, opts.scaling);
         let y_scaler = ColumnScaler::fit(y, opts.y_scaling);
         let k0 = x.kernel(&x_scaler, opts.missing)?;
         let ys = y_scaler.transform(y)?;

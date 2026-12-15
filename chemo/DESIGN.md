@@ -20,6 +20,7 @@ so it can be split out later. See ROADMAP.md, workstream D.
 | `opls` | OPLS and OPLS-DA for one or several responses and two or more classes: `A` predictive components (default: rank of Y, i.e. `G - 1` for `G` classes) and `K` orthogonal ones, CV Q2 and predictions, VIP4 predictive and orthogonal, S-plot per predictive component, autofit, prediction. With one response it is the usual single-y OPLS (checked against ropls); with several (Trygg and Wold 2002), each orthogonal weight is a PLS loading with the span of `E'Y` removed, so the orthogonal scores are uncorrelated with every response. ropls has no multi-response OPLS, so that case is checked by identities in `tests/features.rs` (orthogonality to Y, `K = 0` equals PLS, coefficients, projection, sparse = dense). |
 | `o2pls` | O2PLS: the simultaneous algorithm (as OmicsPLS) and the sequential Trygg-Wold one; joint, X-orthogonal and Y-orthogonal parts, inner relations, both-way prediction, R2/Q2 per part. Wide blocks use a subspace-iteration SVD of `X'Y` without forming it. |
 | `multiblock` | MB-PCA and MB-PLS (concatenated block-scaled blocks; super weights, block weights, block scores, block importance), hierarchical models (base PCA/PLS per block, top PCA/PLS on their scores). |
+| `consensus` | Consensus OPLS(-DA) (Boccard and Rutledge 2013): block kernels normalised to unit Frobenius norm and weighted (RV with Y by default) into a consensus kernel; fitted as OPLS of the concatenated, block-weighted blocks, which equals kernel OPLS with the linear kernel. Block contributions (lambda), block loadings, prediction. Checked against R ConsensusOPLS as a black box (`tests/consensus.rs`, see below). |
 | `batch` | Batch evolution models (Wold 1998): observation-level PLS against maturity, per-batch score/DModX trajectories on a common maturity grid, control bands, monitoring of new batches, batch-level models on unfolded trajectories. |
 | `multilevel` | Paired and repeated-measures designs: within-subject matrix, cross-validation segments by subject, multilevel PLS-DA/OPLS-DA (Westerhuis 2010) with permutations restricted to subjects, paired differences for OPLS-EP (`Opls::fit_ep`, Jonsson 2015) with a sign-flip permutation test. |
 | `importance` | Selectivity ratio by target projection (Rajalahti 2009) and significance multivariate correlation, sMC (Tran 2014), per response of a PLS or OPLS model, with F-based p-values. Checked by identities in `tests/importance.rs`: for a one-component PLS the selectivity ratio is `R2_j / (1 - R2_j)`, the OPLS target-projected score is the predictive score, sMC against a dense evaluation of its definition. |
@@ -207,6 +208,21 @@ Where we deliberately differ from ropls:
   scores (multiblock reports scores of undeflated blocks; we keep both
   conventions) to 1e-6.
 
+## Consensus OPLS against R ConsensusOPLS
+
+ConsensusOPLS (GPL) is used as a black box: `tests/reference/gen_consensus.R`
+runs it on synthetic blocks and stores its outputs. Its block kernels are the
+order-one polynomial kernel `X X' + 1` divided by its Frobenius norm (offset
+1 in chemo's options), and its block weights, which it calls RV, are neither
+the RV nor the modified RV coefficient of the block with Y and are not
+documented; chemo defaults to the RV coefficient and takes the package's
+weights as `ConsensusWeight::Custom` for the comparison. Given those, the
+normalised kernels agree to 1e-10, block contributions to 1e-8, predictive
+and orthogonal scores up to scale (correlation 1 - 1e-10), and R2Y exactly.
+Its R2X, computed from kernels, is below ours by a constant 1.7e-4 for every
+component. Its leave-one-out Q2 re-centres each training fold, while chemo
+keeps the global scaling as SIMCA and ropls do, so Q2 differs by up to 0.04.
+
 ## Paired designs
 
 Multilevel models remove each subject's mean and fit the within-subject
@@ -244,6 +260,8 @@ matrix unfolds component-major.
   Wiklund et al. 2008.
 - O2PLS: Trygg and Wold 2003; el Bouhaddani et al. 2018 (OmicsPLS).
 - Multiblock: Westerhuis, Kourti and MacGregor 1998.
+- Consensus OPLS-DA: Boccard and Rutledge 2013, Anal. Chim. Acta 769:30;
+  RV coefficient: Robert and Escoufier 1976.
 - Batch evolution: Wold et al. 1998.
 - Multilevel PLS-DA: Westerhuis et al. 2010, Metabolomics 6:119. OPLS-EP:
   Jonsson et al. 2015, Metabolomics 11:1667.

@@ -176,6 +176,7 @@
 #![allow(clippy::needless_range_loop, clippy::large_enum_variant)]
 
 pub mod batch;
+pub mod consensus;
 pub mod cv;
 pub mod diagnostics;
 #[cfg(feature = "cuda")]

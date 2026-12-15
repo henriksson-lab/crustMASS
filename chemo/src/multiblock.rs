@@ -231,7 +231,7 @@ impl MbPls {
     }
 }
 
-fn concat_raw(blocks: &[Mat], ranges: &[(usize, usize)]) -> Result<Mat> {
+pub(crate) fn concat_raw(blocks: &[Mat], ranges: &[(usize, usize)]) -> Result<Mat> {
     if blocks.len() != ranges.len() {
         return Err(ChemoError::Shape(format!("expected {} blocks, got {}", ranges.len(), blocks.len())));
     }
