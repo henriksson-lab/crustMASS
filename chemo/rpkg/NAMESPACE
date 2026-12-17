@@ -1,8 +1,8 @@
 useDynLib(chemo, .registration = TRUE)
 
-export(pca, pls, opls, opls_ep, o2pls, mbpls)
+export(pca, pls, opls, opls_ep, o2pls, mbpls, consensus_opls)
 export(paired_differences, within_subjects)
-export(permutation_test, jackknife, cv_anova, vip, s_plot, diagnostics)
+export(permutation_test, jackknife, cv_anova, vip, s_plot, diagnostics, selectivity_ratio, smc)
 export(model_to_json, model_from_json)
 
 S3method(pls, default)

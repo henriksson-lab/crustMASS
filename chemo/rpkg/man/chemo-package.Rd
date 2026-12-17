@@ -10,11 +10,15 @@ R turns formulas, data frames and factors into matrices and labels.
 Fitting: \code{\link{pca}}, \code{\link{pls}} (PLS, PLS-DA),
 \code{\link{opls}} (OPLS, OPLS-DA), \code{\link{opls_ep}} (paired designs),
 multilevel PLS-DA / OPLS-DA through a formula \code{y ~ . | subject} or the
-\code{subject} argument, \code{\link{o2pls}} and \code{\link{mbpls}}.
+\code{subject} argument, \code{\link{o2pls}}, \code{\link{mbpls}} and
+\code{\link{consensus_opls}} (consensus OPLS-DA).
 
 Validation: SIMCA-style cross-validation (seven interleaved segments by
 default), \code{\link{permutation_test}}, \code{\link{cv_anova}},
 \code{\link{jackknife}}, Hotelling T2 and DModX (\code{\link{diagnostics}}).
+
+Variable importance: \code{\link{vip}}, \code{\link{s_plot}},
+\code{\link{selectivity_ratio}} and \code{\link{smc}}.
 
 Missing values (\code{NA}) are allowed in X and handled by NIPALS. Fitted
 models carry their Rust state as JSON (\code{\link{model_to_json}}), so they

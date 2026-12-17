@@ -10,7 +10,9 @@
 \description{
 \code{permutation_test} refits the model on permuted responses (within
 subjects for multilevel models, random sign flips for OPLS-EP) and compares
-R2Y and Q2 with their permutation distributions. \code{jackknife} gives
+R2Y and Q2 with their permutation distributions; the refits use the model's
+own options and numbers of components (for consensus OPLS the block weights
+are refitted too). \code{jackknife} gives
 standard errors and intervals from the cross-validation segment models.
 \code{cv_anova} is the CV-ANOVA F test (Eriksson et al. 2008); \code{vip}
 the variable importance; \code{s_plot} the S-plot coordinates of an OPLS
@@ -33,7 +35,7 @@ diagnostics(model)
   \item{seed}{Random seed (the test is reproducible for a given seed).}
   \item{x, y, subject}{Data, for a model fitted with \code{keep_data = FALSE}
     or read from JSON. For \code{print}, the test result.}
-  \item{groups}{Groups to permute within (PLS and OPLS).}
+  \item{groups}{Groups to permute within (PLS, OPLS, multiblock and consensus models).}
   \item{what}{The parameter to jack-knife.}
   \item{alpha}{Level of the intervals.}
   \item{centre}{Centre of the jack-knife variance: the full model or the segment mean.}

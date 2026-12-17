@@ -12,7 +12,7 @@ o2pls(x, y, joint = 1L, x_ortho = 0L, y_ortho = 0L, scaling = "center",
     y_scaling = "center", cv = 7, algorithm = c("simultaneous", "sequential"))
 mbpls(blocks, y, ncomp = NULL, scaling = "uv", y_scaling = "uv", cv = 7,
     weight = c("sqrt_variables", "total_variance", "none"), alpha = 0.05,
-    tol = 1e-12, max_iter = 10000L)
+    tol = 1e-12, max_iter = 10000L, keep_data = TRUE)
 }
 \arguments{
   \item{x, y}{Numeric matrices with the same rows.}
@@ -23,7 +23,7 @@ mbpls(blocks, y, ncomp = NULL, scaling = "uv", y_scaling = "uv", cv = 7,
   \item{blocks}{A (named) list of matrices with the same rows.}
   \item{ncomp}{Number of components; \code{NULL} selects them by cross-validation.}
   \item{weight}{Block weighting after column scaling.}
-  \item{alpha, tol, max_iter}{As in \code{\link{pls}}.}
+  \item{alpha, tol, max_iter, keep_data}{As in \code{\link{pls}}.}
 }
 \examples{
 set.seed(3)

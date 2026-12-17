@@ -85,6 +85,21 @@ formula_data <- function(formula, data, env) {
   list(x = x, y = y, subject = subject)
 }
 
+# A list of blocks as numeric matrices with names: unnamed blocks become
+# block1, block2, ..., and columns without names <block>_1, <block>_2, ...
+as_blocks <- function(blocks) {
+  if (!is.list(blocks) || is.data.frame(blocks)) stop("blocks must be a list of matrices")
+  blocks <- lapply(blocks, as_x, what = "block")
+  bn <- names(blocks)
+  if (is.null(bn)) bn <- rep("", length(blocks))
+  bn[bn == ""] <- paste0("block", seq_along(blocks))[bn == ""]
+  names(blocks) <- bn
+  for (k in seq_along(blocks))
+    if (is.null(colnames(blocks[[k]])))
+      colnames(blocks[[k]]) <- paste0(bn[k], "_", seq_len(ncol(blocks[[k]])))
+  blocks
+}
+
 # ---------------------------------------------------------------------------
 # Model objects
 
@@ -123,13 +138,23 @@ new_model <- function(json, alpha = 0.05, xnames = NULL, ynames = NULL, obsnames
   if (is.matrix(d$loadings)) colnames(d$loadings) <- component_names(pred_prefix, ncol(d$loadings))
   if (is.matrix(d$ortho_scores)) colnames(d$ortho_scores) <- component_names("o", ncol(d$ortho_scores))
   if (is.matrix(d$ortho_loadings)) colnames(d$ortho_loadings) <- component_names("o", ncol(d$ortho_loadings))
-  yn <- if (!is.null(d$classes)) d$classes else ynames
+  yn <- response_names(d, ynames)
   for (m in c("coefficients", "coefficients_original", "fitted", "cv_predictions"))
     if (is.matrix(d[[m]]) && length(yn) == ncol(d[[m]])) colnames(d[[m]]) <- yn
   if (!is.null(d$intercept) && length(yn) == length(d$intercept)) names(d$intercept) <- yn
   class(d) <- c(paste0("chemo_", gsub("-", "_", d$kind)), "chemo_model")
   d
 }
+
+# Names of the response columns: for DA the class each dummy column stands
+# for (with two classes, the single column is the second class).
+response_names <- function(model, ynames = model$ynames) {
+  if (!is.null(model$response_classes)) model$response_classes else ynames
+}
+
+# Names of the components of an OPLS model: predictive, then orthogonal.
+opls_component_names <- function(model)
+  c(component_names("p", model$n_pred), component_names("o", model$n_ortho))
 
 # ---------------------------------------------------------------------------
 # PCA
@@ -302,18 +327,63 @@ o2pls <- function(x, y, joint = 1L, x_ortho = 0L, y_ortho = 0L, scaling = "cente
 #' matrices with the same rows), with block weights, scores and importance.
 mbpls <- function(blocks, y, ncomp = NULL, scaling = "uv", y_scaling = "uv", cv = 7,
                   weight = c("sqrt_variables", "total_variance", "none"), alpha = 0.05,
-                  tol = 1e-12, max_iter = 10000L) {
-  if (!is.list(blocks) || is.data.frame(blocks)) stop("blocks must be a list of matrices")
-  blocks <- lapply(blocks, as_x, what = "block")
+                  tol = 1e-12, max_iter = 10000L, keep_data = TRUE) {
+  blocks <- as_blocks(blocks)
   widths <- vapply(blocks, ncol, integer(1))
   x <- do.call(cbind, blocks)
   y <- as_x(y, "y")
   opts <- supervised_opts(ncomp = ncomp, scaling = scaling, y_scaling = y_scaling, cv = cv,
                           missing = "rescale", tol = tol, max_iter = max_iter)
   m <- new_model(rs_mbpls_fit(x, as.integer(widths), y, match.arg(weight), opts), alpha,
-                 colnames(x), colnames(y), rownames(x), match.call())
+                 colnames(x), colnames(y), rownames(x), match.call(),
+                 if (keep_data) list(x = x, y = y) else NULL)
   m$block_names <- names(blocks)
   if (!is.null(names(blocks))) names(m$block_importance) <- names(blocks)
+  m
+}
+
+#' Consensus OPLS, or consensus OPLS-DA when `y` is a factor (Boccard and
+#' Rutledge 2013): each block (a list of matrices with the same rows) gives
+#' a linear kernel normalised to unit Frobenius norm, the kernels are
+#' summed with block weights, and OPLS is fitted to the sum.
+#'
+#' `weight`: "rv" (the RV coefficient of each block with the response),
+#' "equal", or one positive number per block. `kernel_offset = 1`
+#' normalises the kernel `X X' + 1` as R ConsensusOPLS does. The result
+#' holds `rv`, `block_weights`, the block contributions `lambda` and their
+#' normalised form `contribution` (blocks x components) and
+#' `block_loadings`. Predict with a list of blocks.
+consensus_opls <- function(blocks, y, ortho = NULL, pred = NULL, scaling = "uv",
+                           y_scaling = "uv", cv = 7, weight = "rv", kernel_offset = 0,
+                           alpha = 0.05, tol = 1e-12, max_iter = 10000L, keep_data = TRUE) {
+  blocks <- as_blocks(blocks)
+  widths <- vapply(blocks, ncol, integer(1))
+  x <- do.call(cbind, blocks)
+  r <- as_response(y)
+  if (nrow(x) != if (is.null(r$y)) length(r$labels) else nrow(r$y))
+    stop("blocks and y differ in the number of observations")
+  if (is.numeric(weight) && length(weight) != length(blocks))
+    stop("give one weight per block")
+  opts <- supervised_opts(ortho = ortho, pred = pred, scaling = scaling, y_scaling = y_scaling,
+                          cv = cv, missing = "rescale", tol = tol, max_iter = max_iter)
+  opts$weight <- if (is.numeric(weight)) as.double(weight) else match.arg(weight, c("rv", "equal"))
+  opts$kernel_offset <- as.double(kernel_offset)
+  ynames <- if (is.null(r$y)) NULL else colnames(r$y) %||%
+    (if (ncol(r$y) == 1) "y" else paste0("y", seq_len(ncol(r$y))))
+  json <- rs_consensus_fit(x, as.integer(widths), r$y, r$labels, r$classes, opts)
+  m <- new_model(json, alpha, colnames(x), ynames, rownames(x), match.call(),
+                 if (keep_data) list(x = x, y = r$y, labels = r$labels) else NULL)
+  bn <- names(blocks)
+  cn <- opls_component_names(m)
+  m$block_names <- bn
+  names(m$rv) <- bn
+  names(m$block_weights) <- bn
+  names(m$kernel_norms) <- bn
+  dimnames(m$lambda) <- list(bn, cn)
+  dimnames(m$contribution) <- list(bn, cn)
+  names(m$block_loadings) <- bn
+  for (k in seq_along(blocks))
+    dimnames(m$block_loadings[[k]]) <- list(colnames(blocks[[k]]), cn)
   m
 }
 
@@ -330,10 +400,13 @@ mbpls <- function(blocks, y, ncomp = NULL, scaling = "uv", y_scaling = "uv", cv 
 permutation_test <- function(model, n = 100L, seed = 1, x = NULL, y = NULL, subject = NULL,
                              groups = NULL) {
   kind <- model$kind
-  if (!kind %in% c("pls", "plsda", "opls", "oplsda", "ep", "multilevel-plsda", "multilevel-oplsda"))
-    stop("permutation tests are available for PLS, OPLS and OPLS-EP models")
+  if (!kind %in% c("pls", "plsda", "opls", "oplsda", "ep", "multilevel-plsda",
+                   "multilevel-oplsda", "mbpls", "consensus", "consensusda"))
+    stop("permutation tests are available for PLS, OPLS, OPLS-EP, multiblock PLS and ",
+         "consensus OPLS models")
   dat <- model$data
   if (!is.null(x)) {
+    if (is.list(x) && !is.data.frame(x)) x <- do.call(cbind, lapply(x, as_x, what = "block"))
     dat <- list(x = as_x(x), subject = subject)
     if (!is.null(y)) {
       r <- as_response(y)
@@ -352,10 +425,10 @@ permutation_test <- function(model, n = 100L, seed = 1, x = NULL, y = NULL, subj
   } else {
     da <- !is.null(model$classes)
     if (da && length(dat$labels) == 0) stop("give the class labels as y")
-    labels <- if (da) dat$labels else character(0)
-    classes <- if (da) model$classes else character(0)
+    if (!da && is.null(dat$y)) stop("give y")
     g <- if (is.null(groups)) integer(0) else as.integer(factor(groups))
-    rs_permutation_test(model$json, dat$x, dat$y, labels, classes, g, n, seed)
+    rs_permutation_test(model$json, dat$x, if (da) NULL else dat$y,
+                        if (da) dat$labels else character(0), g, n, seed)
   }
   class(r) <- "chemo_permutation"
   r
@@ -374,7 +447,7 @@ cv_anova <- function(model) {
   a <- model$cv_anova
   if (is.null(a)) stop("no CV-ANOVA: the model was not cross-validated")
   df <- as.data.frame(a)
-  yn <- if (!is.null(model$classes)) model$classes else model$ynames
+  yn <- response_names(model)
   if (length(yn) == nrow(df)) rownames(df) <- yn
   df
 }
@@ -392,7 +465,7 @@ jackknife <- function(model, what = c("coefficients", "coefficients_original", "
   for (m in c("estimate", "se", "lower", "upper", "excludes_zero")) {
     j[[m]] <- name_rows(j[[m]], model$xnames)
     if (what %in% c("coefficients", "coefficients_original")) {
-      yn <- if (!is.null(model$classes)) model$classes else model$ynames
+      yn <- response_names(model)
       if (length(yn) == ncol(j[[m]])) colnames(j[[m]]) <- yn
     }
   }
@@ -409,6 +482,44 @@ vip <- function(model) {
     model$vip
   } else stop("the model has no VIP")
 }
+
+# Selectivity ratio or sMC table.
+importance_table <- function(model, kind, response, x) {
+  if (is.null(x)) {
+    x <- model$data$x
+    if (is.null(x)) stop("the model keeps no data: give the training x")
+  } else if (is.list(x) && !is.data.frame(x)) {
+    x <- do.call(cbind, lapply(x, as_x, what = "block"))
+  }
+  x <- as_x(x)
+  if (is.character(response)) {
+    k <- match(response, response_names(model))
+    if (is.na(k)) stop("unknown response ", response)
+    response <- k
+  }
+  r <- rs_importance(model$json, x, as.integer(response), kind)
+  stat <- if (kind == "sr") "sr" else "f"
+  d <- data.frame(explained = r$explained, residual = r$residual, r$statistic, p = r$p_value)
+  if (length(model$xnames) == nrow(d) && !anyDuplicated(model$xnames)) rownames(d) <- model$xnames
+  names(d)[3] <- stat
+  attr(d, "scores") <- name_rows(as.matrix(r$scores), model$obsnames)[, 1]
+  d
+}
+
+#' Selectivity ratio (target projection; Rajalahti et al. 2009) of each
+#' variable for one response of a PLS or OPLS model (by number or name; for
+#' DA models the class, see `model$response_classes`): explained and
+#' residual sums of squares of each scaled variable on the target-projected
+#' score, their ratio `sr`, and its p-value from F(N - 1, N - 2). The
+#' target-projected scores are in `attr(, "scores")`. Needs the training
+#' data, kept by default in the model.
+selectivity_ratio <- function(model, response = 1L, x = NULL)
+  importance_table(model, "sr", response, x)
+
+#' Significance multivariate correlation (sMC; Tran et al. 2014): each
+#' variable's variation along the regression vector against the residual,
+#' with an F(1, N - 2) test. Arguments as [selectivity_ratio()].
+smc <- function(model, response = 1L, x = NULL) importance_table(model, "smc", response, x)
 
 #' S-plot values of an OPLS model: covariance p(cov) and correlation p(corr)
 #' of the predictive scores with each scaled variable.
@@ -481,7 +592,7 @@ predict.chemo_model <- function(object, newdata, type = c("response", "class", "
                   all = list(y = object$fitted, scores = object$scores, t2 = object$t2,
                              dmodx = object$dmodx)))
   }
-  if (inherits(object, "chemo_mbpls")) {
+  if (inherits(object, c("chemo_mbpls", "chemo_consensus", "chemo_consensusda"))) {
     if (is.list(newdata) && !is.data.frame(newdata))
       newdata <- do.call(cbind, lapply(newdata, as_x, what = "block"))
   }
@@ -495,7 +606,7 @@ predict.chemo_model <- function(object, newdata, type = c("response", "class", "
   r <- rs_predict(object$json, x)
   rn <- rownames(newdata)
   for (m in c("y", "scores", "ortho_scores")) r[[m]] <- name_rows(r[[m]], rn)
-  yn <- if (!is.null(object$classes)) object$classes else object$ynames
+  yn <- response_names(object)
   if (is.matrix(r$y) && length(yn) == ncol(r$y)) colnames(r$y) <- yn
   if (is.matrix(r$scores) && is.matrix(object$scores)) colnames(r$scores) <- colnames(object$scores)
   switch(type,
@@ -509,6 +620,7 @@ model_title <- function(kind) {
   switch(kind, pca = "PCA", pls = "PLS", plsda = "PLS-DA", opls = "OPLS", oplsda = "OPLS-DA",
          ep = "OPLS-EP", "multilevel-plsda" = "Multilevel PLS-DA",
          "multilevel-oplsda" = "Multilevel OPLS-DA", o2pls = "O2PLS", mbpls = "Multiblock PLS",
+         consensus = "Consensus OPLS", consensusda = "Consensus OPLS-DA",
          kind)
 }
 
@@ -534,6 +646,10 @@ print.chemo_model <- function(x, ...) {
   }
   if (!is.null(x$classes)) cat("  classes:", paste(x$classes, collapse = ", "), "\n")
   if (!is.null(x$subjects)) cat(sprintf("  %d subjects\n", length(x$subjects)))
+  if (!is.null(x$contribution)) {
+    cat("  block contributions (predictive):\n")
+    print(round(x$contribution[, seq_len(x$n_pred), drop = FALSE], 3))
+  }
   invisible(x)
 }
 

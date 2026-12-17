@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 
+use chemo::consensus::{ConsensusOpls, ConsensusOptions, ConsensusWeight};
+use chemo::importance::Importance;
 use chemo::jackknife::Centre;
 use chemo::multiblock::BlockWeight;
 use chemo::multilevel::{self, Subjects};
 use chemo::o2pls::O2plsAlgorithm;
 use chemo::pls::dummy_y_ordered;
-use chemo::validation::{self, CvAnova, PermutationTest};
+use chemo::validation::{CvAnova, PermutationTest};
 use chemo::{
     ChemoError, Folds, LatentModel, Mat, MbPls, MissingScores, O2pls, O2plsOptions, Opls, OplsOptions, Pca, PcaOptions,
     Pls, PlsOptions, Scaling,
@@ -22,8 +24,9 @@ use serde::{Deserialize, Serialize};
 
 type R<T> = extendr_api::Result<T>;
 
-/// Version of the saved-model format.
-const FORMAT: u32 = 1;
+/// Version of the saved-model format. Format 1 kept the fit options next
+/// to the model; from format 2 the models hold them.
+const FORMAT: u32 = 2;
 
 fn err(e: ChemoError) -> Error {
     Error::Other(e.to_string())
@@ -266,9 +269,10 @@ enum Model {
     Opls(Opls),
     O2pls(O2pls),
     MbPls(MbPls),
+    Consensus(ConsensusOpls),
 }
 
-/// The options a model was fitted with, for refits in permutation tests.
+/// The options of a format-1 model (read only, to fill in the model's own).
 #[derive(Serialize, Deserialize)]
 enum Options {
     Pca(PcaOptions),
@@ -290,32 +294,28 @@ struct Saved {
     y: Option<Mat>,
     /// Subject names of a multilevel model.
     subjects: Option<Vec<String>>,
+    #[serde(default, skip_serializing)]
     options: Option<Options>,
 }
 
 impl Saved {
-    fn new(kind: &str, model: Model, y: Option<Mat>, options: Options) -> Saved {
-        Saved { format: FORMAT, kind: kind.into(), model, y, subjects: None, options: Some(options) }
-    }
-    fn pls_options(&self) -> R<PlsOptions> {
-        match &self.options {
-            Some(Options::Pls(o)) => Ok(o.clone()),
-            _ => Err(other("the model holds no PLS options")),
-        }
-    }
-    fn opls_options(&self) -> R<OplsOptions> {
-        match &self.options {
-            Some(Options::Opls(o)) => Ok(o.clone()),
-            _ => Err(other("the model holds no OPLS options")),
-        }
+    fn new(kind: &str, model: Model, y: Option<Mat>) -> Saved {
+        Saved { format: FORMAT, kind: kind.into(), model, y, subjects: None, options: None }
     }
     fn json(&self) -> R<String> {
         serde_json::to_string(self).map_err(|e| other(format!("serialising the model: {e}")))
     }
     fn parse(json: &str) -> R<Saved> {
-        let s: Saved = serde_json::from_str(json).map_err(|e| other(format!("reading the model: {e}")))?;
+        let mut s: Saved = serde_json::from_str(json).map_err(|e| other(format!("reading the model: {e}")))?;
         if s.format > FORMAT {
             return Err(other(format!("model format {} is newer than this package ({FORMAT})", s.format)));
+        }
+        match (s.options.take(), &mut s.model) {
+            (Some(Options::Pca(o)), Model::Pca(m)) => m.options = o,
+            (Some(Options::Pls(o)), Model::Pls(m)) => m.options = o,
+            (Some(Options::Pls(o)), Model::MbPls(m)) => m.model.options = o,
+            (Some(Options::Opls(o)), Model::Opls(m)) => m.options = o,
+            _ => {}
         }
         Ok(s)
     }
@@ -386,6 +386,7 @@ fn describe_pls(o: &mut Out, m: &Pls, y: Option<&Mat>, alpha: f64) -> R<()> {
         .put("fitted", mat_out(&m.fitted()))
         .put("cv_predictions", opt_mat(m.cv_predictions.as_ref()))
         .put("classes", opt_strings(m.classes.clone()))
+        .put("response_classes", opt_strings(m.response_classes().map(<[String]>::to_vec)))
         .put("cv_classes", opt_strings(m.cv_classes()))
         .put("jackknife_available", m.segment_models.is_some());
     if let Some(y) = y {
@@ -428,6 +429,7 @@ fn describe_opls(o: &mut Out, m: &Opls, y: Option<&Mat>, alpha: f64) -> R<()> {
         .put("fitted", mat_out(&m.fitted()))
         .put("cv_predictions", opt_mat(m.cv_predictions.as_ref()))
         .put("classes", opt_strings(m.classes.clone()))
+        .put("response_classes", opt_strings(m.response_classes().map(<[String]>::to_vec)))
         .put("cv_classes", opt_strings(m.cv_classes()))
         .put("jackknife_available", m.segment_models.is_some());
     if let Some(y) = y {
@@ -488,6 +490,16 @@ fn describe(json: &str, alpha: f64) -> R<Robj> {
                 .put("block_importance", vec_out(&m.block_importance))
                 .put("block_widths", usize_out(&m.ranges.iter().map(|(a, b)| b - a).collect::<Vec<_>>()));
         }
+        Model::Consensus(m) => {
+            describe_opls(&mut o, &m.model, s.y.as_ref(), alpha)?;
+            o.put("rv", vec_out(&m.rv))
+                .put("block_weights", vec_out(&m.weights))
+                .put("kernel_norms", vec_out(&m.kernel_norms))
+                .put("lambda", mat_out(&m.lambda))
+                .put("contribution", mat_out(&m.contribution))
+                .put("block_loadings", mats_out(&m.block_loadings))
+                .put("block_widths", usize_out(&m.ranges.iter().map(|(a, b)| b - a).collect::<Vec<_>>()));
+        }
     }
     if let Some(sub) = s.subjects {
         o.put("subjects", sub);
@@ -503,7 +515,7 @@ fn pca_fit(x: Robj, opts: List) -> R<String> {
     let x = mat_in(x)?;
     let o = Opts::new(opts).pca()?;
     let m = Pca::fit(&x, &o).map_err(err)?;
-    Saved::new("pca", Model::Pca(m), None, Options::Pca(o)).json()
+    Saved::new("pca", Model::Pca(m), None).json()
 }
 
 /// PLS or PLS-DA: `labels` (with `classes` giving the class order) for DA,
@@ -515,11 +527,11 @@ fn pls_fit(x: Robj, y: Robj, labels: Vec<String>, classes: Vec<String>, opts: Li
     if labels.is_empty() {
         let y = mat_in(y)?;
         let m = Pls::fit(&x, &y, &o).map_err(err)?;
-        Saved::new("pls", Model::Pls(m), Some(y), Options::Pls(o)).json()
+        Saved::new("pls", Model::Pls(m), Some(y)).json()
     } else {
         let (y, _) = dummy_y_ordered(&labels, &classes).map_err(err)?;
         let m = Pls::fit_da_ordered(&x, &labels, &classes, &o).map_err(err)?;
-        Saved::new("plsda", Model::Pls(m), Some(y), Options::Pls(o)).json()
+        Saved::new("plsda", Model::Pls(m), Some(y)).json()
     }
 }
 
@@ -530,11 +542,11 @@ fn opls_fit(x: Robj, y: Robj, labels: Vec<String>, classes: Vec<String>, opts: L
     if labels.is_empty() {
         let y = mat_in(y)?;
         let m = Opls::fit_multi(&x, &y, &o).map_err(err)?;
-        Saved::new("opls", Model::Opls(m), Some(y), Options::Opls(o)).json()
+        Saved::new("opls", Model::Opls(m), Some(y)).json()
     } else {
         let (y, _) = dummy_y_ordered(&labels, &classes).map_err(err)?;
         let m = Opls::fit_da_ordered(&x, &labels, &classes, &o).map_err(err)?;
-        Saved::new("oplsda", Model::Opls(m), Some(y), Options::Opls(o)).json()
+        Saved::new("oplsda", Model::Opls(m), Some(y)).json()
     }
 }
 
@@ -545,7 +557,7 @@ fn opls_ep_fit(diff: Robj, opts: List) -> R<String> {
     let o = Opts::new(opts).opls()?;
     let m = Opls::fit_ep(&d, &o).map_err(err)?;
     let ones = Mat::from_column(&vec![1.0; d.nrows()]);
-    Saved::new("ep", Model::Opls(m), Some(ones), Options::Opls(o)).json()
+    Saved::new("ep", Model::Opls(m), Some(ones)).json()
 }
 
 /// Multilevel PLS-DA (`method = "pls"`) or OPLS-DA (`"opls"`).
@@ -559,13 +571,13 @@ fn multilevel_fit(method: &str, x: Robj, labels: Vec<String>, subjects: Vec<Stri
             let o = o.pls()?;
             let m = multilevel::fit_pls_da(&x, &labels, &s, &o).map_err(err)?;
             let y = dummy_y_ordered(&labels, m.classes.as_ref().unwrap()).map_err(err)?.0;
-            Saved::new("multilevel-plsda", Model::Pls(m), Some(y), Options::Pls(o))
+            Saved::new("multilevel-plsda", Model::Pls(m), Some(y))
         }
         "opls" => {
             let o = o.opls()?;
             let m = multilevel::fit_opls_da(&x, &labels, &s, &o).map_err(err)?;
             let y = dummy_y_ordered(&labels, m.classes.as_ref().unwrap()).map_err(err)?.0;
-            Saved::new("multilevel-oplsda", Model::Opls(m), Some(y), Options::Opls(o))
+            Saved::new("multilevel-oplsda", Model::Opls(m), Some(y))
         }
         _ => return Err(other(format!("unknown multilevel method {method:?}"))),
     };
@@ -578,7 +590,7 @@ fn o2pls_fit(x: Robj, y: Robj, opts: List) -> R<String> {
     let (x, y) = (mat_in(x)?, mat_in(y)?);
     let o = Opts::new(opts).o2pls()?;
     let m = O2pls::fit(&x, &y, &o).map_err(err)?;
-    Saved::new("o2pls", Model::O2pls(m), Some(y), Options::O2pls(o)).json()
+    Saved::new("o2pls", Model::O2pls(m), Some(y)).json()
 }
 
 /// Multiblock PLS on concatenated blocks of the given widths.
@@ -588,7 +600,44 @@ fn mbpls_fit(x: Robj, widths: &[i32], y: Robj, weight: &str, opts: List) -> R<St
     let y = mat_in(y)?;
     let o = Opts::new(opts).pls()?;
     let m = MbPls::fit(&blocks, &y, block_weight(weight)?, &o).map_err(err)?;
-    Saved::new("mbpls", Model::MbPls(m), Some(y), Options::Pls(o)).json()
+    Saved::new("mbpls", Model::MbPls(m), Some(y)).json()
+}
+
+/// Consensus OPLS(-DA) on concatenated blocks of the given widths:
+/// `labels` (with `classes` in order) for DA, otherwise the matrix `y`.
+/// Options: those of OPLS, plus `weight` ("rv", "equal", or numeric block
+/// weights) and `kernel_offset`.
+#[extendr]
+fn consensus_fit(
+    x: Robj,
+    widths: &[i32],
+    y: Robj,
+    labels: Vec<String>,
+    classes: Vec<String>,
+    opts: List,
+) -> R<String> {
+    let blocks = split_blocks(&mat_in(x)?, widths)?;
+    let o = Opts::new(opts);
+    let weight = match o.get("weight") {
+        None => ConsensusWeight::Rv,
+        Some(w) => match (w.as_str(), w.as_real_slice()) {
+            (Some("rv"), _) => ConsensusWeight::Rv,
+            (Some("equal"), _) => ConsensusWeight::Equal,
+            (Some(s), _) => return Err(other(format!("unknown block weighting {s:?}"))),
+            (None, Some(v)) => ConsensusWeight::Custom(v.to_vec()),
+            _ => return Err(other("weight must be \"rv\", \"equal\" or numeric")),
+        },
+    };
+    let c = ConsensusOptions { opls: o.opls()?, weight, kernel_offset: o.real("kernel_offset", 0.0) };
+    if labels.is_empty() {
+        let y = mat_in(y)?;
+        let m = ConsensusOpls::fit(&blocks, &y, &c).map_err(err)?;
+        Saved::new("consensus", Model::Consensus(m), Some(y)).json()
+    } else {
+        let (y, _) = dummy_y_ordered(&labels, &classes).map_err(err)?;
+        let m = ConsensusOpls::fit_da_ordered(&blocks, &labels, &classes, &c).map_err(err)?;
+        Saved::new("consensusda", Model::Consensus(m), Some(y)).json()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -634,12 +683,26 @@ fn predict_model(json: &str, x: Robj) -> R<Robj> {
             o.put("y", mat_out(&m.predict_y(&x).map_err(err)?));
         }
         Model::MbPls(m) => {
-            let widths: Vec<i32> = m.ranges.iter().map(|(a, b)| (b - a) as i32).collect();
-            let blocks = split_blocks(&x, &widths)?;
+            let blocks = split_blocks(&x, &widths_of(&m.ranges))?;
             o.put("y", mat_out(&m.predict(&blocks).map_err(err)?));
+        }
+        Model::Consensus(m) => {
+            let blocks = split_blocks(&x, &widths_of(&m.ranges))?;
+            let (t, to) = m.transform(&blocks).map_err(err)?;
+            o.put("y", mat_out(&m.predict(&blocks).map_err(err)?))
+                .put("scores", mat_out(&t))
+                .put("ortho_scores", mat_out(&to));
+            if m.model.classes.is_some() {
+                o.put("class", m.predict_class(&blocks).map_err(err)?);
+            }
+            projection_out(&mut o, &m.model, &x)?;
         }
     }
     o.done()
+}
+
+fn widths_of(ranges: &[(usize, usize)]) -> Vec<i32> {
+    ranges.iter().map(|(a, b)| (b - a) as i32).collect()
 }
 
 /// X predicted from Y by an O2PLS model.
@@ -700,34 +763,37 @@ fn seed(s: f64) -> u64 {
     }
 }
 
-/// Permutation test of the PLS or OPLS model `json` (refitted with its
-/// options), with labels for DA and 1-based `groups` to permute within
-/// (empty for none).
+fn n_perm_in(n: i32) -> R<usize> {
+    usize::try_from(n).map_err(|_| other("n_perm must be non-negative"))
+}
+
+/// Permutation test of the model `json`, refitted with its own options and
+/// numbers of components: `y` (or `labels` for DA models) are the training
+/// responses and 1-based `groups` restrict the permutations (empty for
+/// none). Multiblock and consensus models take the concatenated blocks.
 #[allow(clippy::too_many_arguments)]
 #[extendr]
-fn permutation_test(
-    json: &str,
-    x: Robj,
-    y: Robj,
-    labels: Vec<String>,
-    classes: Vec<String>,
-    groups: &[i32],
-    n_perm: i32,
-    seed_: f64,
-) -> R<Robj> {
+fn permutation_test(json: &str, x: Robj, y: Robj, labels: Vec<String>, groups: &[i32], n_perm: i32, seed_: f64) -> R<Robj> {
     let saved = Saved::parse(json)?;
     let x = mat_in(x)?;
-    let y = if labels.is_empty() { mat_in(y)? } else { dummy_y_ordered(&labels, &classes).map_err(err)?.0 };
     let g = groups_in(groups)?;
-    let n_perm = usize::try_from(n_perm).map_err(|_| other("n_perm must be non-negative"))?;
+    let (n, sd) = (n_perm_in(n_perm)?, seed(seed_));
+    let y_for = |classes: Option<&Vec<String>>| -> R<Mat> {
+        match classes {
+            Some(c) if !labels.is_empty() => Ok(dummy_y_ordered(&labels, c).map_err(err)?.0),
+            Some(_) => Err(other("give the class labels")),
+            None => mat_in(y.clone()),
+        }
+    };
     let p = match &saved.model {
-        Model::Pls(_) => {
-            validation::permutation_test_pls_grouped(&x, &y, g.as_deref(), &saved.pls_options()?, n_perm, seed(seed_))
+        Model::Pls(m) => m.permutation_test(&x, &y_for(m.classes.as_ref())?, g.as_deref(), n, sd),
+        Model::Opls(m) => m.permutation_test(&x, &y_for(m.classes.as_ref())?, g.as_deref(), n, sd),
+        Model::MbPls(m) => m.model.permutation_test(&x, &y_for(None)?, g.as_deref(), n, sd),
+        Model::Consensus(m) => {
+            let blocks = split_blocks(&x, &widths_of(&m.ranges))?;
+            m.permutation_test(&blocks, &y_for(m.model.classes.as_ref())?, g.as_deref(), n, sd)
         }
-        Model::Opls(_) => {
-            validation::permutation_test_opls_grouped(&x, &y, g.as_deref(), &saved.opls_options()?, n_perm, seed(seed_))
-        }
-        _ => return Err(other("permutation tests need a PLS or OPLS model")),
+        _ => return Err(other("permutation tests need a PLS, OPLS or consensus OPLS model")),
     }
     .map_err(err)?;
     perm_out(&p)
@@ -745,15 +811,18 @@ fn multilevel_permutation_test(
     seed_: f64,
 ) -> R<Robj> {
     let saved = Saved::parse(json)?;
-    let x = mat_in(x)?;
     let s = Subjects::new(&subjects).map_err(err)?;
-    let n_perm = usize::try_from(n_perm).map_err(|_| other("n_perm must be non-negative"))?;
+    let w = s.within(&mat_in(x)?).map_err(err)?;
+    let (n, sd) = (n_perm_in(n_perm)?, seed(seed_));
+    let classes = |c: Option<&Vec<String>>| c.cloned().ok_or_else(|| other("not a multilevel model"));
     let p = match &saved.model {
-        Model::Pls(_) => {
-            multilevel::permutation_test_pls_da(&x, &labels, &s, &saved.pls_options()?, n_perm, seed(seed_))
+        Model::Pls(m) => {
+            let y = dummy_y_ordered(&labels, &classes(m.classes.as_ref())?).map_err(err)?.0;
+            m.permutation_test(&w, &y, Some(&s.index), n, sd)
         }
-        Model::Opls(_) => {
-            multilevel::permutation_test_opls_da(&x, &labels, &s, &saved.opls_options()?, n_perm, seed(seed_))
+        Model::Opls(m) => {
+            let y = dummy_y_ordered(&labels, &classes(m.classes.as_ref())?).map_err(err)?.0;
+            m.permutation_test(&w, &y, Some(&s.index), n, sd)
         }
         _ => return Err(other("not a multilevel model")),
     }
@@ -764,11 +833,42 @@ fn multilevel_permutation_test(
 /// Sign-flip permutation test of OPLS-EP.
 #[extendr]
 fn ep_permutation_test(json: &str, diff: Robj, n_perm: i32, seed_: f64) -> R<Robj> {
-    let saved = Saved::parse(json)?;
-    let d = mat_in(diff)?;
-    let n_perm = usize::try_from(n_perm).map_err(|_| other("n_perm must be non-negative"))?;
-    let p = validation::permutation_test_ep(&d, &saved.opls_options()?, n_perm, seed(seed_)).map_err(err)?;
-    perm_out(&p)
+    match Saved::parse(json)?.model {
+        Model::Opls(m) => perm_out(&m.permutation_test_ep(&mat_in(diff)?, n_perm_in(n_perm)?, seed(seed_)).map_err(err)?),
+        _ => Err(other("not an OPLS-EP model")),
+    }
+}
+
+/// Selectivity ratio (`kind = "sr"`) or sMC (`"smc"`) of each variable for
+/// response `response` (1-based) of a PLS, OPLS, multiblock or consensus
+/// model; `x` is the training data (concatenated blocks).
+#[extendr]
+fn importance(json: &str, x: Robj, response: i32, kind: &str) -> R<Robj> {
+    let s = Saved::parse(json)?;
+    let x = mat_in(x)?;
+    let r = usize::try_from(response - 1).map_err(|_| other("responses are numbered from 1"))?;
+    let sr = match kind {
+        "sr" => true,
+        "smc" => false,
+        _ => return Err(other(format!("unknown importance {kind:?}"))),
+    };
+    let pls = |m: &Pls| if sr { m.selectivity_ratio(&x, r) } else { m.smc(&x, r) };
+    let opls = |m: &Opls| if sr { m.selectivity_ratio(&x, r) } else { m.smc(&x, r) };
+    let i: Importance = match &s.model {
+        Model::Pls(m) => pls(m),
+        Model::MbPls(m) => pls(&m.model),
+        Model::Opls(m) => opls(m),
+        Model::Consensus(m) => opls(&m.model),
+        _ => return Err(other("selectivity ratio and sMC need a PLS or OPLS model")),
+    }
+    .map_err(err)?;
+    let mut o = Out::default();
+    o.put("explained", vec_out(&i.explained))
+        .put("residual", vec_out(&i.residual))
+        .put("statistic", vec_out(&i.statistic))
+        .put("p_value", vec_out(&i.p_value))
+        .put("scores", vec_out(&i.scores));
+    o.done()
 }
 
 /// Jack-knife standard errors and intervals of `what` ("coefficients",
@@ -792,7 +892,7 @@ fn jackknife(json: &str, what: &str, centre: &str, alpha: f64) -> R<Robj> {
     let j = match &s.model {
         Model::Pls(m) => pls(m),
         Model::MbPls(m) => pls(&m.model),
-        Model::Opls(m) => match what {
+        Model::Opls(m) | Model::Consensus(ConsensusOpls { model: m, .. }) => match what {
             "coefficients" => m.coefficient_jackknife(c),
             "coefficients_original" => m.coefficient_jackknife_original(c),
             "loadings" => m.loading_jackknife(c),
@@ -837,6 +937,8 @@ extendr_module! {
     fn multilevel_fit;
     fn o2pls_fit;
     fn mbpls_fit;
+    fn consensus_fit;
+    fn importance;
     fn predict_model;
     fn o2pls_predict_x;
     fn within_subjects;
