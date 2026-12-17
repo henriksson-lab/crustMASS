@@ -111,6 +111,11 @@ enum Cmd {
         /// Rank by the fingerprint alone, without the candidate prior.
         #[arg(long)]
         no_prior: bool,
+        /// Probability that a feature's compound is among the candidates;
+        /// candidate probabilities (and the estimated FDR) are scaled by it.
+        /// 1 assumes every compound is in the databases.
+        #[arg(long, default_value_t = 1.0)]
+        present_probability: f64,
     },
     /// Prepare a spectral library for fast identity search: spectra cleaned,
     /// weighted and sorted by precursor m/z, with their decoys, in one file
@@ -383,21 +388,25 @@ fn main() -> std::io::Result<()> {
                 next_id += n;
             }
         }
-        Cmd::Structures { inputs, model, candidates, out, ppm, top, instrument, no_prior } => {
+        Cmd::Structures { inputs, model, candidates, out, ppm, top, instrument, no_prior, present_probability } => {
+            if !(present_probability > 0.0 && present_probability <= 1.0) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "--present-probability must be in (0, 1]"));
+            }
             use massrust_metab::formula_score::IonType;
-            use massrust_metab::structure::{clean_query, Candidates, Instrument, Model, Ranked};
+            use massrust_metab::structure::{clean_query, rank_query, Candidates, FragmentTolerance, Instrument, Model, Ranked, Ranker};
             use rayon::prelude::*;
             use std::io::Write;
             let inst = Instrument::parse(&instrument)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown instrument {instrument}")))?;
             let model = Model::open(&model)?;
             let cands = Candidates::open(&candidates)?;
-            let weights = if no_prior { vec![0.0; cands.prior_names.len()] } else { cands.prior_weights(&model.prior_weights) };
+            let ranker = Ranker::new(&model, &cands, !no_prior);
             log::info!(
-                "{} candidate structures; score scale {}, prior {}",
+                "{} candidate structures; score scale {}, explained share {:+.3}, prior {}",
                 cands.len(),
-                model.score_scale,
-                cands.prior_names.iter().zip(&weights).map(|(n, w)| format!("{n} {w:+.3}")).collect::<Vec<_>>().join(", ")
+                ranker.score_scale,
+                ranker.explained_weight,
+                cands.prior_names.iter().zip(&ranker.prior).map(|(n, w)| format!("{n} {w:+.3}")).collect::<Vec<_>>().join(", ")
             );
             // one entry per feature: (leading columns, candidates)
             let mut feats: Vec<(String, Vec<Ranked>)> = Vec::new();
@@ -419,25 +428,18 @@ fn main() -> std::io::Result<()> {
                                 .as_ref()
                                 .and_then(|a| IonType::parse(a.adduct.name))
                                 .unwrap_or_else(|| IonType::protonated(x.charge.max(1) * pol as i32));
-                            let mut z = vec![0f32; model.n_bits];
-                            let mut k = 0;
-                            for &si in &x.ms2 {
-                                let s = &run.ms2[si];
-                                let q = clean_query(s.precursor_mz, s.mz.iter().copied().zip(s.intensity.iter().copied()));
-                                if q.is_empty() {
-                                    continue;
-                                }
-                                for (a, b) in z.iter_mut().zip(model.logits(s.precursor_mz, &q, &ion.name, inst, pol)) {
-                                    *a += b;
-                                }
-                                k += 1;
-                            }
-                            if k == 0 {
-                                return None;
-                            }
-                            z.iter_mut().for_each(|v| *v /= k as f32);
+                            let spectra: Vec<(f64, Vec<(f32, f32)>)> = x
+                                .ms2
+                                .iter()
+                                .map(|&si| {
+                                    let s = &run.ms2[si];
+                                    (s.precursor_mz, clean_query(s.precursor_mz, s.mz.iter().copied().zip(s.intensity.iter().copied())))
+                                })
+                                .filter(|s| !s.1.is_empty())
+                                .collect();
+                            let k = spectra.len();
                             let neutral = ion.neutral_mass(x.mz());
-                            let ranked = cands.rank_with(neutral, ppm, &z, model.score_scale, &weights);
+                            let ranked = rank_query(&model, &cands, &spectra, &ion, inst, pol, neutral, ppm, &ranker, FragmentTolerance::default());
                             if ranked.is_empty() {
                                 return None;
                             }
@@ -455,6 +457,13 @@ fn main() -> std::io::Result<()> {
                     log::info!("{label} (polarity {pol}): {} features with candidates in {:.1} s", found.len(), t.elapsed().as_secs_f64());
                     feats.extend(found);
                     next_id += f.len();
+                }
+            }
+            if present_probability < 1.0 {
+                for (_, ranked) in feats.iter_mut() {
+                    for r in ranked.iter_mut() {
+                        r.probability *= present_probability as f32;
+                    }
                 }
             }
             // estimated FDR of the top-1 candidates: features sorted by top-1
@@ -476,7 +485,7 @@ fn main() -> std::io::Result<()> {
             let mut w = BufWriter::new(File::create(&out)?);
             writeln!(
                 w,
-                "run\tfeature_id\tpolarity\tmz\trt\tn_ms2\tion\tneutral_mass\tn_candidates\ttop1_probability\testimated_fdr\trank\tprobability\tscore\tfingerprint_score\tprior_score\tinchikey\tname\tformula\tmass_ppm\tsmiles\tsources"
+                "run\tfeature_id\tpolarity\tmz\trt\tn_ms2\tion\tneutral_mass\tn_candidates\ttop1_probability\testimated_fdr\trank\tprobability\tscore\tfingerprint_score\texplained\tprior_score\tinchikey\tname\tformula\tmass_ppm\tsmiles\tsources"
             )?;
             let t = |s: &str| s.replace(['\t', '\n', '\r'], " ");
             for (fi, (lead, ranked)) in feats.iter().enumerate() {
@@ -485,13 +494,14 @@ fn main() -> std::io::Result<()> {
                     let cand = cands.get(c.index);
                     writeln!(
                         w,
-                        "{lead}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.3}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{:.2}\t{}\t{}",
+                        "{lead}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.3}\t{:.2}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{:.2}\t{}\t{}",
                         ranked[0].probability,
                         fdr[fi],
                         r + 1,
                         c.probability,
                         c.total,
                         c.fingerprint,
+                        c.explained,
                         c.prior,
                         t(cand.inchikey),
                         t(cand.name),

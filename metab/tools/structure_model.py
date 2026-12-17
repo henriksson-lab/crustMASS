@@ -46,6 +46,33 @@ FRAG_MAX = 1500.0
 LOSS_MAX = 500.0
 N_FRAG = int(FRAG_MAX / FRAG_BIN)
 N_LOSS = int(LOSS_MAX / FRAG_BIN)
+# elements of the formula inputs, with their lowest valences (RDBE)
+FEL = ["C", "H", "N", "O", "P", "S", "F", "Cl", "Br", "I"]
+FVAL = [4, 1, 3, 2, 3, 2, 1, 1, 1, 1]
+_FORMULA_CACHE = {}
+
+
+def parse_formula(s):
+    """Element counts (int16, FEL order) of a Hill formula; None if empty,
+    charged or with an element outside FEL other than Si, Na, K."""
+    import re
+    if s in _FORMULA_CACHE:
+        return _FORMULA_CACHE[s]
+    out = None
+    if s and not any(ch in s for ch in "+-[]()."):
+        c = np.zeros(len(FEL), np.int16)
+        ok = True
+        for el, n in re.findall(r"([A-Z][a-z]?)(\d*)", s):
+            n = int(n) if n else 1
+            if el in FEL:
+                c[FEL.index(el)] += n
+            elif el not in ("Si", "Na", "K"):
+                ok = False
+        out = c if ok else None
+    _FORMULA_CACHE[s] = out
+    return out
+
+
 # per-candidate features of the structure prior (section `prior`, f32)
 PRIOR_FEATURES = ["log_pubmed", "log_patent", "annotation_types", "in_pubchemlite", "in_chebi", "in_coconut"]
 ADDUCTS = ["[M+H]+", "[M-H]-", "[M+Na]+", "[M+NH4]+", "[M]+", "[M+K]+", "[M-H2O+H]+", "[M+H-H2O]+",
@@ -103,6 +130,8 @@ def cmd_fingerprints(a):
 
 def _parse_chunk(lines):
     keys, pol, prec, add, inst, offs, idx, wts = [], [], [], [], [], [0], [], []
+    ions, pk_counts, pk_w, pk_offs = [], [], [], [0]
+    none = np.full(len(FEL), -1, np.int16)
     amap = {x: i + 1 for i, x in enumerate(ADDUCTS)}
     for line in lines:
         w = line.rstrip("\n").split("\t")
@@ -124,7 +153,15 @@ def _parse_chunk(lines):
                 idx.append(N_FRAG + int(loss / FRAG_BIN))
                 wts.append(i)
         offs.append(len(idx))
-    return keys, pol, prec, add, inst, offs, idx, wts
+        ion = parse_formula(w[10]) if len(w) > 11 else None
+        ions.append(none if ion is None else ion)
+        pf = w[11].split(";") if ion is not None else []
+        for k, pk in enumerate(w[9].split(";")):
+            c = parse_formula(pf[k]) if k < len(pf) else None
+            pk_counts.append(none if c is None else c)
+            pk_w.append(float(pk.split(":")[1]))
+        pk_offs.append(len(pk_w))
+    return keys, pol, prec, add, inst, offs, idx, wts, ions, pk_counts, pk_w, pk_offs
 
 
 def cmd_featurize(a):
@@ -136,7 +173,13 @@ def cmd_featurize(a):
     with Pool(a.procs) as p:
         parts = p.map(_parse_chunk, chunks)
     keys, pol, prec, add, inst, offs, idx, wts = [], [], [], [], [], [0], [], []
-    for k, po, pr, ad, ins, of, ix, wt in parts:
+    ions, pk_counts, pk_w, pk_offs = [], [], [], [0]
+    for k, po, pr, ad, ins, of, ix, wt, io, pc, pw, po2 in parts:
+        pb = pk_offs[-1]
+        ions += io
+        pk_counts += pc
+        pk_w += pw
+        pk_offs += [pb + o for o in po2[1:]]
         base = offs[-1]
         keys += k
         pol += po
@@ -152,6 +195,10 @@ def cmd_featurize(a):
     np.save(os.path.join(d, "feat_weight.npy"), np.sqrt(np.array(wts, dtype=np.float32)))
     np.save(os.path.join(d, "feat_meta.npy"), np.stack([np.array(pol), np.array(add), np.array(inst)], 1).astype(np.int16))
     np.save(os.path.join(d, "feat_prec.npy"), np.array(prec, dtype=np.float64))
+    np.save(os.path.join(d, "feat_ion_counts.npy"), np.stack(ions).astype(np.int16))
+    np.save(os.path.join(d, "feat_pk_counts.npy"), np.stack(pk_counts).astype(np.int16))
+    np.save(os.path.join(d, "feat_pk_weight.npy"), np.sqrt(np.array(pk_w, dtype=np.float32)))
+    np.save(os.path.join(d, "feat_pk_offsets.npy"), np.array(pk_offs, dtype=np.int64))
     with open(os.path.join(d, "feat_keys.txt"), "w") as f:
         f.write("\n".join(keys) + "\n")
     print(f"{len(keys)} spectra, {len(idx)} features in {time.time() - t:.0f} s", file=sys.stderr)
@@ -184,9 +231,32 @@ def mass_bins(prec):
     return np.clip((np.asarray(prec) / MASS_BIN).astype(np.int64), 0, N_MASS - 1)
 
 
-def build_model(torch, hidden=1024, emb=512, drop=0.2, mass=False):
+def formula_inputs(torch, c, F):
+    """Per-peak formula features: c fragment counts [P, 10] (-1 rows: no
+    subformula), F the precursor ion counts of each peak's spectrum [P, 10]
+    (-1 rows: no formula). 32 columns: explained, log1p fragment counts,
+    log1p loss counts, fragment share of each element, fragment RDBE / 10."""
+    val = torch.tensor(FVAL, dtype=torch.float32, device=c.device) - 2
+    e = ((c[:, :1] >= 0) & (F[:, :1] >= 0)).float()
+    c0, F0 = c.clamp(min=0), F.clamp(min=0)
+    loss = (F0 - c0).clamp(min=0)
+    frac = c0 / F0.clamp(min=1)
+    rdbe = 1 + (c0 * val).sum(1, keepdim=True) / 2
+    return torch.cat([e, torch.log1p(c0) * e, torch.log1p(loss) * e, frac * e, rdbe / 10 * e], 1)
+
+
+def ion_inputs(torch, F):
+    """Precursor ion formula features [B, 12]: has formula, log1p counts, RDBE / 10."""
+    val = torch.tensor(FVAL, dtype=torch.float32, device=F.device) - 2
+    h = (F[:, :1] >= 0).float()
+    F0 = F.clamp(min=0)
+    rdbe = 1 + (F0 * val).sum(1, keepdim=True) / 2
+    return torch.cat([h, torch.log1p(F0) * h, rdbe / 10 * h], 1)
+
+
+def build_model(torch, hidden=1024, emb=512, drop=0.2, mass=False, formula=False):
     nn = torch.nn
-    extra = 32 + (16 if mass else 0)
+    extra = 32 + (16 if mass else 0) + (256 + 12 if formula else 0)
 
     class Net(nn.Module):
         def __init__(self):
@@ -197,17 +267,23 @@ def build_model(torch, hidden=1024, emb=512, drop=0.2, mass=False):
             self.pol = nn.Embedding(2, 8)
             if mass:
                 self.mass = nn.Embedding(N_MASS, 16)
+            if formula:
+                self.peak = nn.Sequential(nn.Linear(32, 256), nn.GELU(), nn.Linear(256, 256))
             self.mlp = nn.Sequential(
                 nn.LayerNorm(emb + extra), nn.Linear(emb + extra, hidden), nn.GELU(), nn.Dropout(drop),
                 nn.Linear(hidden, hidden), nn.GELU(), nn.Dropout(drop),
                 nn.Linear(hidden, N_BITS))
 
-        def forward(self, idx, off, w, meta):
+        def forward(self, idx, off, w, meta, pk_c=None, pk_seg=None, pk_w=None, ion=None):
             x = self.peaks(idx, off, per_sample_weights=w)
             pol = (meta[:, 0] > 0).long()
             parts = [x, self.adduct(meta[:, 1].long()), self.inst(meta[:, 2].long()), self.pol(pol)]
             if mass:
                 parts.append(self.mass(meta[:, 3].long()))
+            if formula:
+                h = self.peak(formula_inputs(torch, pk_c, ion[pk_seg])) * pk_w[:, None]
+                parts.append(torch.zeros(x.shape[0], h.shape[1], device=x.device, dtype=h.dtype).index_add_(0, pk_seg, h))
+                parts.append(ion_inputs(torch, ion))
             return self.mlp(torch.cat(parts, 1))
 
     return Net()
@@ -217,6 +293,10 @@ def load(a):
     d = a.data
     feat = {k: np.load(os.path.join(d, f"feat_{k}.npy")) for k in ["offsets", "index", "weight", "meta"]}
     prec = np.load(os.path.join(d, "feat_prec.npy"))
+    for k in ["ion_counts", "pk_counts", "pk_weight", "pk_offsets"]:
+        fn = os.path.join(d, f"feat_{k}.npy")
+        if os.path.exists(fn):
+            feat[k] = np.load(fn)
     feat["meta"] = np.concatenate([feat["meta"].astype(np.int64), mass_bins(prec)[:, None]], 1)
     skeys = open(os.path.join(d, "feat_keys.txt")).read().split()
     fkeys = open(os.path.join(d, "fp_keys.txt")).read().split()
@@ -225,22 +305,40 @@ def load(a):
     return feat, skeys, fkeys, formulas, fp
 
 
-def batch(feat, rows, torch, dev):
+def batch(feat, rows, torch, dev, formula=False, drop=0.0, rng=None):
+    """Model inputs for spectra `rows`; with `formula`, the per-peak and
+    precursor formula inputs too (a fraction `drop` of spectra without)."""
     off = feat["offsets"]
     starts, ends = off[rows], off[rows + 1]
     idx = np.concatenate([feat["index"][s:e] for s, e in zip(starts, ends)])
     w = np.concatenate([feat["weight"][s:e] for s, e in zip(starts, ends)])
     o = np.concatenate([[0], np.cumsum(ends - starts)[:-1]])
-    return (torch.from_numpy(idx.astype(np.int64)).to(dev), torch.from_numpy(o.astype(np.int64)).to(dev),
-            torch.from_numpy(w).to(dev), torch.from_numpy(np.ascontiguousarray(feat["meta"][rows]).astype(np.int64)).to(dev))
+    out = (torch.from_numpy(idx.astype(np.int64)).to(dev), torch.from_numpy(o.astype(np.int64)).to(dev),
+           torch.from_numpy(w).to(dev), torch.from_numpy(np.ascontiguousarray(feat["meta"][rows]).astype(np.int64)).to(dev))
+    if not formula:
+        return out
+    po = feat["pk_offsets"]
+    ps, pe = po[rows], po[rows + 1]
+    pk_c = np.concatenate([feat["pk_counts"][s:e] for s, e in zip(ps, pe)])
+    pk_w = np.concatenate([feat["pk_weight"][s:e] for s, e in zip(ps, pe)])
+    seg = np.repeat(np.arange(len(rows)), pe - ps)
+    ion = feat["ion_counts"][rows].copy()
+    if drop > 0:
+        ion[rng.random(len(rows)) < drop] = -1
+    return out + formula_tensors(torch, dev, pk_c, seg, pk_w, ion)
 
 
-def predict(model, feat, rows, torch, dev, bs=4096):
+def formula_tensors(torch, dev, pk_c, seg, pk_w, ion):
+    return (torch.from_numpy(pk_c.astype(np.float32)).to(dev), torch.from_numpy(seg.astype(np.int64)).to(dev),
+            torch.from_numpy(pk_w.astype(np.float32)).to(dev), torch.from_numpy(ion.astype(np.float32)).to(dev))
+
+
+def predict(model, feat, rows, torch, dev, bs=4096, formula=False):
     model.eval()
     out = []
     with torch.no_grad():
         for i in range(0, len(rows), bs):
-            out.append(model(*batch(feat, rows[i:i + bs], torch, dev)).float().cpu().numpy())
+            out.append(model(*batch(feat, rows[i:i + bs], torch, dev, formula)).float().cpu().numpy())
     return np.concatenate(out) if out else np.zeros((0, N_BITS), np.float32)
 
 
@@ -290,11 +388,11 @@ def cmd_train(a):
         by_f.setdefault(f, []).append(i)
     by_f = {k: np.array(v) for k, v in by_f.items()}
     fp_t = torch.from_numpy(fp.astype(np.float32))
-    model = build_model(torch, mass=a.mass).to(dev)
+    model = build_model(torch, mass=a.mass, formula=a.formula).to(dev)
     os.makedirs(a.out, exist_ok=True)
     import json
     with open(os.path.join(a.out, "config.json"), "w") as f:
-        json.dump({"mass": a.mass, "per_structure": a.per_structure}, f)
+        json.dump({"mass": a.mass, "per_structure": a.per_structure, "formula": a.formula}, f)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
 
     def epoch_rows():
@@ -334,7 +432,7 @@ def cmd_train(a):
         tot = 0.0
         for i in range(0, len(perm) - a.batch + 1, a.batch):
             rows = perm[i:i + a.batch]
-            x = batch(feat, rows, torch, dev)
+            x = batch(feat, rows, torch, dev, a.formula, a.formula_drop, rng)
             y = fp_t[target[rows]].to(dev)
             loss = lossf(model(*x), y)
             opt.zero_grad()
@@ -343,14 +441,14 @@ def cmd_train(a):
             sched.step()
             tot += loss.item()
             step += 1
-        z = predict(model, feat, val_s, torch, dev)
+        z = predict(model, feat, val_s, torch, dev, formula=a.formula)
         r, n = rank_eval(z, target[val_s], by_f, formulas, fp)
         print(f"epoch {ep + 1}: loss {tot / max(1, len(perm) // a.batch):.4f} ({time.time() - t:.0f} s)", file=sys.stderr)
         report(f"  validation (one spectrum per structure)", r, n)
     torch.save(model.state_dict(), os.path.join(a.out, "model.pt"))
     for name, rows in [("test", test), ("held-out ENTACT compounds", hold_rows)]:
         s = subset(rows, 100000)
-        z = predict(model, feat, s, torch, dev)
+        z = predict(model, feat, s, torch, dev, formula=a.formula)
         r, n = rank_eval(z, target[s], by_f, formulas, fp)
         report(f"{name} (one spectrum per structure)", r, n)
         np.save(os.path.join(a.out, f"ranks_{name.split()[0]}.npy"), np.stack([r, n], 1))
@@ -371,6 +469,8 @@ def cmd_export(a):
     if os.path.exists(rp):
         r = json.load(open(rp))
         head.append(f"score_scale {r['score_scale']:.8g}")
+        if "explained_weight" in r:
+            head.append(f"explained_weight {r['explained_weight']:.8g}")
         head += [f"prior_weight {k} {v:.8g}" for k, v in r["prior"].items()]
     blobs = []
     for n in names:
@@ -396,15 +496,20 @@ def cmd_export(a):
                     lines.append(line)
                 if len(lines) >= 30:
                     break
-        k, po, pr, ad, ins, of, ix, wt = _parse_chunk(lines)
+        k, po, pr, ad, ins, of, ix, wt, io, pc, pw, pko = _parse_chunk(lines)
         feat = {"offsets": np.array(of, np.int64), "index": np.array(ix, np.int32),
                 "weight": np.sqrt(np.array(wt, np.float32)),
-                "meta": np.stack([np.array(po), np.array(ad), np.array(ins), mass_bins(pr)], 1).astype(np.int64)}
-        z = predict(model, feat, np.arange(len(lines)), torch, "cpu")
+                "meta": np.stack([np.array(po), np.array(ad), np.array(ins), mass_bins(pr)], 1).astype(np.int64),
+                "ion_counts": np.stack(io), "pk_counts": np.stack(pc), "pk_weight": np.sqrt(np.array(pw, np.float32)),
+                "pk_offsets": np.array(pko, np.int64)}
+        z = predict(model, feat, np.arange(len(lines)), torch, "cpu", formula=cfg["formula"])
         with open(os.path.join(a.out, "check.tsv"), "w") as f:
             for line, zz, inst in zip(lines, z, ins):
                 w = line.rstrip("\n").split("\t")
-                f.write("\t".join([w[2], w[3], str(inst), w[1], w[9], ",".join(f"{v:.6g}" for v in zz)]) + "\n")
+                # the formula columns: ion formula and per-peak subformulas (empty without)
+                ion_f = w[10] if len(w) > 11 and parse_formula(w[10]) is not None else ""
+                pkf = w[11] if ion_f else ""
+                f.write("\t".join([w[2], w[3], str(inst), w[1], w[9], ",".join(f"{v:.6g}" for v in zz), ion_f, pkf]) + "\n")
         print(f"{len(lines)} reference spectra written to check.tsv", file=sys.stderr)
 
 
@@ -560,11 +665,11 @@ def cand_field(c, i, k):
 
 def load_trained(out, torch, dev):
     import json
-    cfg = {"mass": False}
+    cfg = {"mass": False, "formula": False}
     p = os.path.join(out, "config.json")
     if os.path.exists(p):
         cfg.update(json.load(open(p)))
-    model = build_model(torch, mass=cfg["mass"])
+    model = build_model(torch, mass=cfg["mass"], formula=cfg["formula"])
     model.load_state_dict(torch.load(os.path.join(out, "model.pt"), map_location="cpu"))
     return model.to(dev), cfg
 
@@ -656,7 +761,7 @@ def cmd_evaluate(a):
             if len(rows) >= a.n:
                 break
         rows = np.array(rows)
-        z = predict(model, feat, rows, torch, dev)
+        z = predict(model, feat, rows, torch, dev, formula=cfg["formula"])
         qs = []
         for r, zz in zip(rows, z):
             t = key_idx[skeys[r]]
@@ -686,6 +791,124 @@ def cmd_evaluate(a):
                    "score_scale_no_prior": sc, "candidates": os.path.basename(a.candidates), "ppm": a.ppm}, f, indent=1)
 
 
+def absent_report(test, sc, w):
+    """Queries whose answer is not a candidate, simulated by removing the
+    true structure: the top-1 probabilities they get, and the observed FDR
+    of a mixture with a fraction `pi` of present answers when the
+    probabilities are scaled by `pi` (`massmetab structures
+    --present-probability`)."""
+    present, absent = [], []
+    for q in test:
+        r, p1, ok = apply_ranker(q, sc, w)
+        present.append((p1, ok))
+        keep = np.arange(len(q["score"])) != q["true"]
+        if keep.sum() == 0:
+            continue
+        z = sc * q["score"][keep].astype(np.float64) + q["prior"][keep].astype(np.float64) @ w
+        z = np.exp(z - z.max())
+        absent.append(z.max() / z.sum())
+    absent = np.array(absent)
+    print(f"answer absent (true structure removed, {len(absent)} queries): top-1 probability "
+          f"median {np.median(absent):.3f}, >= 0.5 for {100 * np.mean(absent >= 0.5):.1f}%, >= 0.9 for {100 * np.mean(absent >= 0.9):.1f}%")
+    print("| share present (pi) | scaled | estimated FDR | accepted | observed FDR |\n|---|---|---:|---:|---:|")
+    for pi in [1.0, 0.8, 0.5]:
+        n_abs = int(round(len(present) * (1 - pi) / pi))
+        rows = [(p, ok) for p, ok in present] + [(p, False) for p in absent[:n_abs]]
+        for scaled in ([False, True] if pi < 1 else [False]):
+            p = np.array([r[0] for r in rows]) * (pi if scaled else 1)
+            ok = np.array([r[1] for r in rows], float)
+            o = np.argsort(-p)
+            est = np.cumsum(1 - p[o]) / np.arange(1, len(p) + 1)
+            obs = np.cumsum(1 - ok[o]) / np.arange(1, len(p) + 1)
+            for t in [0.05, 0.1, 0.2]:
+                k = int((est <= t).sum())
+                if k:
+                    print(f"| {pi} | {'yes' if scaled else 'no'} | {t} | {k} | {obs[k - 1]:.3f} |")
+    sys.stdout.flush()
+
+
+def cmd_fit(a):
+    """Fit the ranker on components computed by the Rust ranking code
+    (`examples/structure_eval.rs`): fingerprint log-likelihood under each
+    candidate's formula, the share of the spectrum its formula explains,
+    and the candidate prior. Validation and test spectra, one per
+    structure, of structures in at least one database; candidates in at
+    least one database. Writes OUT_DIR/ranker.json."""
+    import json
+    import subprocess
+    import torch
+    feat, skeys, fkeys, formulas, fp = load(a)
+    c = read_mscand(a.candidates)
+    names = c["prior_names"]
+    key_idx = {}
+    for i in range(c["n"]):
+        key_idx.setdefault(cand_field(c, i, 0)[:14], i)
+    in_db = c["prior"][:, 3:6].sum(1) > 0
+    hold = holdout_keys(a.holdout) if a.holdout else set()
+    folds = np.array([fold_of(k) for k in skeys])
+    has_ion = feat["ion_counts"][:, 0] >= 0 if "ion_counts" in feat else np.ones(len(skeys), bool)
+    rng = np.random.default_rng(1)
+    qpath = os.path.join(a.out, "fit_queries.tsv")
+    with open(qpath, "w") as f:
+        for split, fold in [("validation", 1), ("test", 0)]:
+            seen, n = set(), 0
+            for r in rng.permutation(np.where((folds == fold) & has_ion)[0]):
+                k = skeys[r]
+                if k in seen or k in hold or k not in key_idx or not in_db[key_idx[k]]:
+                    continue
+                seen.add(k)
+                f.write(f"{split}\t{r}\t{k}\n")
+                n += 1
+                if n >= a.n:
+                    break
+    comp = os.path.join(a.out, "fit_components.tsv")
+    t = time.time()
+    subprocess.run([a.bin, os.path.join(a.out, "model.bin"), a.candidates, os.path.join(a.data, "spectra.tsv"), qpath,
+                    str(a.ppm), comp], check=True)
+    print(f"ranked in {time.time() - t:.0f} s", file=sys.stderr)
+    rows = {}
+    with open(comp) as f:
+        next(f)
+        for line in f:
+            sp, q, ci, tr, fpv, ex = line.split("\t")
+            ci = int(ci)
+            if not in_db[ci]:
+                continue
+            rows.setdefault((sp, int(q)), []).append((ci, int(tr), float(fpv), float(ex)))
+    res = {"validation": [], "test": []}
+    for (sp, q), v in rows.items():
+        tr = [i for i, x in enumerate(v) if x[1]]
+        if not tr:
+            continue
+        ci = np.array([x[0] for x in v])
+        res[sp].append({"score": np.array([x[2] for x in v], np.float32), "true": tr[0],
+                        "prior": np.concatenate([np.array([[x[3]] for x in v], np.float32),
+                                                 np.asarray(c["prior"][ci], np.float32)], 1)})
+    print(f"queries: validation {len(res['validation'])}, test {len(res['test'])}", file=sys.stderr)
+    k = 1 + len(names)
+    fits = {}
+    for label, n in [("fingerprint", 0), ("fingerprint + explained", 1), ("fingerprint + explained + prior", k)]:
+        sc, w = fit_ranker(res["validation"], n, torch)
+        fits[label] = (sc, np.concatenate([w, np.zeros(k - n)]))
+    # prior only: the fingerprint weight fixed at 0
+    q0 = [dict(q, score=np.zeros_like(q["score"])) for q in res["validation"]]
+    _, w = fit_ranker(q0, k, torch)
+    fits["explained + prior"] = (0.0, w)
+    for label, (sc, w) in fits.items():
+        out = [apply_ranker(q, sc, w) for q in res["test"]]
+        ranks = np.array([o[0] for o in out])
+        ncand = np.array([len(q["score"]) for q in res["test"]])
+        print(f"weights {label}: scale {sc:.4f}, " + ", ".join(f"{nm} {v:+.3f}" for nm, v in zip(["explained"] + names, w)))
+        report(f"test, {label}", ranks, ncand)
+        if label == "fingerprint + explained + prior":
+            calibration([(o[1], o[2]) for o in out], f"test, {label}")
+    sc, w = fits["fingerprint + explained + prior"]
+    absent_report(res["test"], sc, w)
+    with open(os.path.join(a.out, "ranker.json"), "w") as f:
+        json.dump({"score_scale": sc, "explained_weight": float(w[0]), "prior": dict(zip(names, map(float, w[1:]))),
+                   "candidates": os.path.basename(a.candidates), "ppm": a.ppm, "log_likelihood": True}, f, indent=1)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -703,6 +926,8 @@ def main():
     q.add_argument("--device", default="cuda")
     q.add_argument("--mass", action="store_true", help="precursor mass embedding as input")
     q.add_argument("--per-structure", type=int, default=0, help="at most this many spectra per structure and epoch")
+    q.add_argument("--formula", action="store_true", help="fragment subformulas and the precursor formula as input")
+    q.add_argument("--formula-drop", type=float, default=0.1, help="fraction of training spectra without formula input")
     q = sp.add_parser("export")
     q.add_argument("out")
     q.add_argument("--data", help="training data directory, for reference logits (check.tsv)")
@@ -714,13 +939,21 @@ def main():
     q.add_argument("--ppm", type=float, default=5.0)
     q.add_argument("--n", type=int, default=4000, help="queries per split")
     q.add_argument("--device", default="cuda")
+    q = sp.add_parser("fit")
+    q.add_argument("data")
+    q.add_argument("out")
+    q.add_argument("candidates")
+    q.add_argument("--bin", required=True, help="the structure_eval example binary")
+    q.add_argument("--holdout")
+    q.add_argument("--ppm", type=float, default=5.0)
+    q.add_argument("--n", type=int, default=4000, help="queries per split")
     q = sp.add_parser("candidates")
     q.add_argument("out")
     q.add_argument("tsv", nargs="+")
     q.add_argument("--procs", type=int, default=24)
     a = p.parse_args()
     {"fingerprints": cmd_fingerprints, "featurize": cmd_featurize, "train": cmd_train, "export": cmd_export,
-     "candidates": cmd_candidates, "evaluate": cmd_evaluate}[a.cmd](a)
+     "candidates": cmd_candidates, "evaluate": cmd_evaluate, "fit": cmd_fit}[a.cmd](a)
 
 
 if __name__ == "__main__":

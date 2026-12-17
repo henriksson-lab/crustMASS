@@ -40,6 +40,7 @@ use std::io;
 use std::path::Path;
 
 use crate::annotate::AnnotateParams;
+use crate::formula::{decompose, Formula, ELECTRON};
 
 fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
@@ -63,6 +64,7 @@ pub struct Model {
     /// Ranker fitted on validation spectra: total score =
     /// `score_scale * (b . z) + prior . prior_weights` (`tools/structure_model.py evaluate`).
     pub score_scale: f32,
+    pub explained_weight: f32,
     pub prior_weights: Vec<(String, f32)>,
     t: HashMap<String, Tensor>,
 }
@@ -97,6 +99,57 @@ fn erf(x: f32) -> f32 {
     s * y as f32
 }
 
+/// Element counts in the model's order (C H N O P S F Cl Br I).
+fn counts(f: &Formula) -> [f32; 10] {
+    use crate::formula::El;
+    let els = [El::C, El::H, El::N, El::O, El::P, El::S, El::F, El::Cl, El::Br, El::I];
+    let mut c = [0f32; 10];
+    for (k, e) in els.iter().enumerate() {
+        c[k] = f.get(*e) as f32;
+    }
+    c
+}
+
+/// Lowest valences minus 2 of the model's elements (for RDBE).
+const VAL_M2: [f32; 10] = [2.0, -1.0, 1.0, 0.0, 1.0, 0.0, -1.0, -1.0, -1.0, -1.0];
+
+/// Per-peak formula inputs, as `formula_inputs` in the training script:
+/// explained, log1p fragment counts, log1p loss counts, fragment share,
+/// fragment RDBE / 10 (counts -1: no subformula or no precursor formula).
+fn peak_formula_inputs(c: &[f32; 10], ion: &[f32; 10]) -> [f32; 32] {
+    let mut f = [0f32; 32];
+    if c[0] < 0.0 || ion[0] < 0.0 {
+        return f;
+    }
+    f[0] = 1.0;
+    let mut rdbe = 1.0;
+    for k in 0..10 {
+        let (ck, fk) = (c[k].max(0.0), ion[k].max(0.0));
+        f[1 + k] = ck.ln_1p();
+        f[11 + k] = (fk - ck).max(0.0).ln_1p();
+        f[21 + k] = ck / fk.max(1.0);
+        rdbe += ck * VAL_M2[k] / 2.0;
+    }
+    f[31] = rdbe / 10.0;
+    f
+}
+
+/// Precursor ion formula inputs: has formula, log1p counts, RDBE / 10.
+fn ion_formula_inputs(ion: &[f32; 10]) -> [f32; 12] {
+    let mut f = [0f32; 12];
+    if ion[0] < 0.0 {
+        return f;
+    }
+    f[0] = 1.0;
+    let mut rdbe = 1.0;
+    for k in 0..10 {
+        f[1 + k] = ion[k].max(0.0).ln_1p();
+        rdbe += ion[k].max(0.0) * VAL_M2[k] / 2.0;
+    }
+    f[11] = rdbe / 10.0;
+    f
+}
+
 fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x / std::f32::consts::SQRT_2))
 }
@@ -115,6 +168,7 @@ impl Model {
         let mut t = HashMap::new();
         let mut mass_bin = None;
         let mut score_scale = 1.0;
+        let mut explained_weight = 0.0;
         let mut prior_weights = Vec::new();
         for line in head.lines() {
             let (k, v) = line.split_once(' ').unwrap_or((line, ""));
@@ -125,6 +179,7 @@ impl Model {
                 "adducts" => adducts = v.split(' ').map(|s| s.to_string()).collect(),
                 "mass_bin" => mass_bin = Some(v.parse().map_err(|_| bad("mass_bin"))?),
                 "score_scale" => score_scale = v.parse().map_err(|_| bad("score_scale"))?,
+                "explained_weight" => explained_weight = v.parse().map_err(|_| bad("explained_weight"))?,
                 "prior_weight" => {
                     let (n, w) = v.split_once(' ').ok_or_else(|| bad("prior_weight"))?;
                     prior_weights.push((n.to_string(), w.parse().map_err(|_| bad("prior_weight"))?));
@@ -157,18 +212,35 @@ impl Model {
         if mass_bin.is_some() != t.contains_key("mass.weight") {
             return Err(bad("mass_bin and the mass embedding must come together"));
         }
-        Ok(Self { n_frag, n_loss, frag_bin, n_bits, adducts, mass_bin, score_scale, prior_weights, t })
+        Ok(Self { n_frag, n_loss, frag_bin, n_bits, adducts, mass_bin, score_scale, explained_weight, prior_weights, t })
     }
 
     /// Fingerprint logits for a cleaned spectrum (see
     /// [`AnnotateParams::clean`]) of precursor `precursor_mz`.
     pub fn logits(&self, precursor_mz: f64, peaks: &[(f32, f32)], adduct: &str, instrument: Instrument, polarity: i8) -> Vec<f32> {
+        self.logits_with(precursor_mz, peaks, adduct, instrument, polarity, None)
+    }
+
+    /// Whether the model takes formula inputs ([`Model::logits_with`]).
+    pub fn uses_formula(&self) -> bool {
+        self.t.contains_key("peak.0.weight")
+    }
+
+    /// As [`Model::logits`], with the precursor ion formula and each peak's
+    /// subformula of it ([`annotate_fragments`], aligned with `peaks`) for
+    /// a model trained with formula inputs; ignored by other models.
+    pub fn logits_with(
+        &self,
+        precursor_mz: f64,
+        peaks: &[(f32, f32)],
+        adduct: &str,
+        instrument: Instrument,
+        polarity: i8,
+        formula: Option<(&Formula, &[Option<Formula>])>,
+    ) -> Vec<f32> {
         // the 64 most intense peaks, intensities summing to 1 (as exported for training)
-        let mut p: Vec<(f32, f32)> = peaks.to_vec();
-        if p.len() > 64 {
-            p.sort_by(|a, b| b.1.total_cmp(&a.1));
-            p.truncate(64);
-        }
+        let order = top_peaks(peaks);
+        let p: Vec<(f32, f32)> = order.iter().map(|&k| peaks[k]).collect();
         let s: f32 = p.iter().map(|x| x.1).sum();
         let emb = &self.t["peaks.weight"];
         let d = emb.shape[1];
@@ -204,6 +276,26 @@ impl Model {
         if let Some(b) = self.mass_bin {
             let n = self.t["mass.weight"].shape[0];
             x.extend(row("mass.weight", ((precursor_mz / b).max(0.0) as usize).min(n - 1)));
+        }
+        if self.uses_formula() {
+            let ion = formula.map(|f| counts(f.0));
+            let none = [-1f32; 10];
+            let ionc = ion.unwrap_or(none);
+            let (w1, b1) = (&self.t["peak.0.weight"], &self.t["peak.0.bias"].data);
+            let (w2, b2) = (&self.t["peak.2.weight"], &self.t["peak.2.bias"].data);
+            let (h1, h2) = (w1.shape[0], w2.shape[0]);
+            let mut acc = vec![0f32; h2];
+            for (j, &k) in order.iter().enumerate() {
+                let c = formula.and_then(|f| f.1.get(k).and_then(|x| x.as_ref())).map(counts).unwrap_or(none);
+                let f = peak_formula_inputs(&c, &ionc);
+                let hid: Vec<f32> = (0..h1).map(|r| gelu(w1.data[r * 32..(r + 1) * 32].iter().zip(&f).map(|(a, b)| a * b).sum::<f32>() + b1[r])).collect();
+                let w = (p[j].1 / s).sqrt();
+                for (r, a) in acc.iter_mut().enumerate() {
+                    *a += w * (w2.data[r * h1..(r + 1) * h1].iter().zip(&hid).map(|(a, b)| a * b).sum::<f32>() + b2[r]);
+                }
+            }
+            x.extend(acc);
+            x.extend(ion_formula_inputs(&ionc));
         }
         // LayerNorm (eps 1e-5, as torch)
         let n = x.len() as f32;
@@ -256,7 +348,13 @@ pub struct Candidates {
 #[derive(Debug, Clone, Copy)]
 pub struct Ranked {
     pub index: usize,
+    /// `b . z` ([`Candidates::rank_with`]), or the fingerprint
+    /// log-likelihood `b . z - sum softplus(z)` under the candidate's own
+    /// formula ([`rank_query`]).
     pub fingerprint: f32,
+    /// Share of the spectrum explained by subformulas of the candidate's
+    /// precursor ion formula (intensity-weighted as the model input).
+    pub explained: f32,
     pub prior: f32,
     pub total: f32,
     pub probability: f32,
@@ -409,18 +507,190 @@ impl Candidates {
             .map(|i| {
                 let fingerprint = self.score(i, z);
                 let prior: f32 = self.prior_features(i).iter().zip(weights).map(|(f, w)| f * w).sum();
-                Ranked { index: i, fingerprint, prior, total: scale * fingerprint + prior, probability: 0.0 }
+                Ranked { index: i, fingerprint, explained: 0.0, prior, total: scale * fingerprint + prior, probability: 0.0 }
             })
             .collect();
-        v.sort_by(|a, b| b.total.total_cmp(&a.total).then(a.index.cmp(&b.index)));
-        if let Some(top) = v.first().map(|r| r.total as f64) {
-            let sum: f64 = v.iter().map(|r| (r.total as f64 - top).exp()).sum();
-            for r in &mut v {
-                r.probability = ((r.total as f64 - top).exp() / sum) as f32;
-            }
-        }
+        sort_and_normalise(&mut v);
         v
     }
+}
+
+/// Sort best first and set the softmax probabilities of the totals.
+pub fn sort_and_normalise(v: &mut [Ranked]) {
+    v.sort_by(|a, b| b.total.total_cmp(&a.total).then(a.index.cmp(&b.index)));
+    if let Some(top) = v.first().map(|r| r.total as f64) {
+        let sum: f64 = v.iter().map(|r| (r.total as f64 - top).exp()).sum();
+        for r in v.iter_mut() {
+            r.probability = ((r.total as f64 - top).exp() / sum) as f32;
+        }
+    }
+}
+
+/// Weights of the ranking: `score_scale * fingerprint + explained_weight *
+/// explained + prior . prior` (prior weights in the candidate file's
+/// feature order).
+#[derive(Debug, Clone)]
+pub struct Ranker {
+    pub score_scale: f32,
+    pub explained_weight: f32,
+    pub prior: Vec<f32>,
+}
+
+impl Ranker {
+    /// The model's fitted ranker for this candidate file; without the prior
+    /// if `use_prior` is false.
+    pub fn new(model: &Model, cands: &Candidates, use_prior: bool) -> Self {
+        let prior = if use_prior { cands.prior_weights(&model.prior_weights) } else { vec![0.0; cands.prior_names.len()] };
+        Self { score_scale: model.score_scale, explained_weight: model.explained_weight, prior }
+    }
+
+    /// Raw components only: scale 1, no explained or prior terms.
+    pub fn raw(cands: &Candidates) -> Self {
+        Self { score_scale: 1.0, explained_weight: 0.0, prior: vec![0.0; cands.prior_names.len()] }
+    }
+}
+
+/// Recompute the totals of ranked candidates under another ranker (the
+/// components are kept), re-sort and renormalise.
+pub fn rescore(v: &mut [Ranked], cands: &Candidates, ranker: &Ranker) {
+    for r in v.iter_mut() {
+        let prior: f32 = cands.prior_features(r.index).iter().zip(&ranker.prior).map(|(f, w)| f * w).sum();
+        r.prior = prior;
+        r.total = ranker.score_scale * r.fingerprint + ranker.explained_weight * r.explained + prior;
+    }
+    sort_and_normalise(v);
+}
+
+fn softplus(z: f32) -> f32 {
+    z.max(0.0) + (-z.abs()).exp().ln_1p()
+}
+
+/// Indices of the (at most) 64 most intense peaks, as the model sees them.
+fn top_peaks(peaks: &[(f32, f32)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..peaks.len()).collect();
+    if peaks.len() > 64 {
+        order.sort_by(|&a, &b| peaks[b].1.total_cmp(&peaks[a].1));
+        order.truncate(64);
+    }
+    order
+}
+
+/// Rank the candidates within `ppm` of `neutral_mass` for one feature:
+/// `spectra` are its cleaned MS2 spectra (precursor m/z, peaks) of ion
+/// type `ion`. Candidates are grouped by formula; for each formula the
+/// fragments are annotated with subformulas of its precursor ion, the
+/// model is run with that formula (if it takes one) and the logits are
+/// averaged over the spectra. Each candidate gets the fingerprint
+/// log-likelihood under its formula, the explained share (averaged over
+/// the spectra), its prior, and the total of `ranker`.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_query(
+    model: &Model,
+    cands: &Candidates,
+    spectra: &[(f64, Vec<(f32, f32)>)],
+    ion: &crate::formula_score::IonType,
+    instrument: Instrument,
+    polarity: i8,
+    neutral_mass: f64,
+    ppm: f64,
+    ranker: &Ranker,
+    tol: FragmentTolerance,
+) -> Vec<Ranked> {
+    let spectra: Vec<&(f64, Vec<(f32, f32)>)> = spectra.iter().filter(|s| !s.1.is_empty()).collect();
+    if spectra.is_empty() {
+        return Vec::new();
+    }
+    let t = neutral_mass * ppm * 1e-6;
+    let range = cands.in_mass_range(neutral_mass - t, neutral_mass + t);
+    let mut by_formula: HashMap<&str, Vec<usize>> = HashMap::new();
+    for i in range {
+        by_formula.entry(cands.get(i).formula).or_default().push(i);
+    }
+    let average = |zs: Vec<Vec<f32>>| -> Vec<f32> {
+        let n = zs.len() as f32;
+        let mut z = vec![0f32; model.n_bits];
+        for l in zs {
+            for (a, b) in z.iter_mut().zip(l) {
+                *a += b / n;
+            }
+        }
+        z
+    };
+    let mut plain: Option<Vec<f32>> = None;
+    let mut out = Vec::new();
+    for (formula, members) in by_formula {
+        let ion_formula = Formula::parse(formula).map(|f| ion.ion_formula(&f)).filter(|f| f.is_valid() && !f.is_empty());
+        let (z, explained) = match &ion_formula {
+            Some(fi) => {
+                let mut expl = 0f32;
+                let mut zs = Vec::new();
+                for (prec, peaks) in &spectra {
+                    let a = annotate_fragments(fi, ion.charge, peaks, tol);
+                    let top = top_peaks(peaks);
+                    let w: Vec<f32> = top.iter().map(|&k| peaks[k].1.max(0.0).sqrt()).collect();
+                    let sw: f32 = w.iter().sum();
+                    if sw > 0.0 {
+                        expl += top.iter().zip(&w).filter(|(k, _)| a[**k].is_some()).map(|(_, w)| w).sum::<f32>() / sw;
+                    }
+                    if model.uses_formula() {
+                        zs.push(model.logits_with(*prec, peaks, &ion.name, instrument, polarity, Some((fi, &a))));
+                    }
+                }
+                let z = if model.uses_formula() {
+                    average(zs)
+                } else {
+                    plain.get_or_insert_with(|| average(spectra.iter().map(|(p, pk)| model.logits(*p, pk, &ion.name, instrument, polarity)).collect())).clone()
+                };
+                (z, expl / spectra.len() as f32)
+            }
+            None => (
+                plain.get_or_insert_with(|| average(spectra.iter().map(|(p, pk)| model.logits(*p, pk, &ion.name, instrument, polarity)).collect())).clone(),
+                0.0,
+            ),
+        };
+        let sp: f32 = z.iter().map(|&v| softplus(v)).sum();
+        for i in members {
+            let fingerprint = cands.score(i, &z) - sp;
+            let prior: f32 = cands.prior_features(i).iter().zip(&ranker.prior).map(|(f, w)| f * w).sum();
+            let total = ranker.score_scale * fingerprint + ranker.explained_weight * explained + prior;
+            out.push(Ranked { index: i, fingerprint, explained, prior, total, probability: 0.0 });
+        }
+    }
+    sort_and_normalise(&mut out);
+    out
+}
+
+/// Fragment tolerance for subformula annotation: `ppm`, but at least
+/// `min_da`.
+#[derive(Debug, Clone, Copy)]
+pub struct FragmentTolerance {
+    pub ppm: f64,
+    pub min_da: f64,
+}
+
+impl Default for FragmentTolerance {
+    fn default() -> Self {
+        Self { ppm: 15.0, min_da: 0.003 }
+    }
+}
+
+/// The subformula of `ion` (the precursor ion's elemental composition,
+/// charge `charge`) closest in mass to each fragment, within the tolerance;
+/// radical and even-electron fragment ions alike (RDBE >= -0.5). None
+/// where no subformula fits.
+pub fn annotate_fragments(ion: &Formula, charge: i32, peaks: &[(f32, f32)], tol: FragmentTolerance) -> Vec<Option<Formula>> {
+    let z = if charge < 0 { -1.0 } else { 1.0 };
+    let mut buf = Vec::new();
+    peaks
+        .iter()
+        .map(|&(mz, _)| {
+            let mass = mz as f64 + z * ELECTRON;
+            let t = (mass * tol.ppm * 1e-6).max(tol.min_da);
+            buf.clear();
+            decompose(mass, t, ion, -0.5, &mut buf);
+            buf.iter().min_by(|a, b| (a.mass() - mass).abs().total_cmp(&(b.mass() - mass).abs())).cloned()
+        })
+        .collect()
 }
 
 /// Clean a query spectrum as for library search and training.
@@ -456,7 +726,12 @@ pub fn check_reference(model: &Model, check_tsv: &Path) -> io::Result<f32> {
             })
             .collect();
         let want: Vec<f32> = w[5].split(',').filter_map(|v| v.parse().ok()).collect();
-        let z = model.logits(prec, &peaks, w[1], inst, pol);
+        let ion = w.get(6).and_then(|s| Formula::parse(s));
+        let frags: Vec<Option<Formula>> = match (&ion, w.get(7)) {
+            (Some(_), Some(pf)) => pf.split(';').map(Formula::parse).collect(),
+            _ => Vec::new(),
+        };
+        let z = model.logits_with(prec, &peaks, w[1], inst, pol, ion.as_ref().map(|f| (f, frags.as_slice())));
         let d = z.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         if std::env::var_os("STRUCTURE_CHECK_VERBOSE").is_some() {
             eprintln!("{prec} {}: {d:.2e}", peaks.len());
@@ -563,6 +838,44 @@ mod tests {
         assert!((p - 1.0).abs() < 1e-6);
         assert!((r[0].probability - 1.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-6);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rescore_combines_components() {
+        let dir = std::env::temp_dir().join(format!("mscand-rescore-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.mscand");
+        let rows: [(&str, f64, &[usize]); 2] = [("B", 200.0, &[1]), ("C", 200.0004, &[0])];
+        write_candidates(&path, &rows, 11, Some(&[1.0, 0.0, 0.0, 0.0]));
+        let c = Candidates::open(&path).unwrap();
+        let r = |index, fingerprint, explained| Ranked { index, fingerprint, explained, prior: 0.0, total: 0.0, probability: 0.0 };
+        let mut v = vec![r(0, -10.0, 0.2), r(1, -8.0, 0.9)];
+        rescore(&mut v, &c, &Ranker { score_scale: 0.5, explained_weight: 0.0, prior: vec![0.0, 0.0] });
+        assert_eq!(v[0].index, 1); // -4 against -5
+        rescore(&mut v, &c, &Ranker { score_scale: 0.5, explained_weight: 0.0, prior: vec![2.0, 0.0] });
+        assert_eq!(v[0].index, 0); // -5 + 2 = -3 against -4
+        rescore(&mut v, &c, &Ranker { score_scale: 0.5, explained_weight: 2.0, prior: vec![2.0, 0.0] });
+        // candidate 0: -5 + 0.4 + 2 = -2.6; candidate 1: -4 + 1.8 = -2.2
+        assert_eq!(v[0].index, 1);
+        assert!((v[0].total + 2.2).abs() < 1e-5 && (v[1].total + 2.6).abs() < 1e-5);
+        assert!((v[0].probability - 1.0 / (1.0 + (-0.4f32).exp())).abs() < 1e-5);
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6 && (softplus(30.0) - 30.0).abs() < 1e-5 && softplus(-30.0) < 1e-12);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fragments_annotated_with_subformulas() {
+        use crate::formula::ELECTRON;
+        let ion = Formula::parse("C6H13O6").unwrap(); // [glucose+H]+
+        let mz = |s: &str| (Formula::parse(s).unwrap().mass() - ELECTRON) as f32;
+        let peaks = [(mz("C6H11O5"), 1.0), (mz("C5H7O3") + 0.001, 0.5), (mz("C3H5O2"), 0.2), (300.123, 0.1), (mz("C2H5Cl"), 0.1)];
+        let a = annotate_fragments(&ion, 1, &peaks, FragmentTolerance::default());
+        let h: Vec<String> = a.iter().map(|f| f.as_ref().map_or(String::new(), |f| f.hill())).collect();
+        assert_eq!(h, vec!["C6H11O5", "C5H7O3", "C3H5O2", "", ""]);
+        // negative mode: [M-H]- fragments
+        let ion = Formula::parse("C6H11O6").unwrap();
+        let neg = [((Formula::parse("C2H3O2").unwrap().mass() + ELECTRON) as f32, 1.0)];
+        assert_eq!(annotate_fragments(&ion, -1, &neg, FragmentTolerance::default())[0].as_ref().unwrap().hill(), "C2H3O2");
     }
 
     #[test]

@@ -11,6 +11,11 @@
 //! entry of each structure that has a SMILES). The key is the first
 //! InChIKey block. Spectra without an InChIKey, SMILES or peaks after
 //! cleaning are left out.
+//!
+//! Two more spectrum columns: the precursor ion formula (from the record's
+//! formula and adduct, if its m/z is within 20 ppm of the precursor; empty
+//! otherwise) and, aligned with the peaks, each fragment's subformula of it
+//! (`structure::annotate_fragments`, empty where none fits).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -19,6 +24,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use massrust_metab::annotate::AnnotateParams;
+use massrust_metab::formula::Formula;
+use massrust_metab::formula_score::IonType;
+use massrust_metab::structure::{annotate_fragments, FragmentTolerance};
 use massrust_metab::library::{classify_licence, Library};
 use rayon::prelude::*;
 
@@ -58,8 +66,24 @@ fn main() -> std::io::Result<()> {
                 }
             }
             let pk: Vec<String> = peaks.iter().map(|(m, i)| format!("{m:.4}:{i:.4}")).collect();
+            let ion = IonType::parse(e.adduct.trim()).and_then(|ion| {
+                let f = Formula::parse(e.formula.trim())?;
+                let fi = ion.ion_formula(&f);
+                (fi.is_valid() && !fi.is_empty() && (fi.ion_mz(ion.charge) - prec).abs() <= prec * 20e-6).then_some((fi, ion.charge))
+            });
+            let (ion_formula, frag) = match &ion {
+                Some((fi, z)) => (
+                    fi.hill(),
+                    annotate_fragments(fi, *z, &peaks, FragmentTolerance::default())
+                        .iter()
+                        .map(|f| f.as_ref().map_or(String::new(), |f| f.hill()))
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                ),
+                None => (String::new(), String::new()),
+            };
             Some(format!(
-                "{}\t{}\t{:.5}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{:.5}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ion_formula}\t{frag}",
                 ik[..14].to_ascii_uppercase(),
                 e.polarity,
                 prec,
@@ -74,7 +98,7 @@ fn main() -> std::io::Result<()> {
         })
         .collect();
     let mut w = BufWriter::new(File::create(out.join("spectra.tsv"))?);
-    writeln!(w, "key\tpolarity\tprecursor_mz\tadduct\tinstrument_type\tcollision_energy\tsource\tlibrary\tlicence\tpeaks")?;
+    writeln!(w, "key\tpolarity\tprecursor_mz\tadduct\tinstrument_type\tcollision_energy\tsource\tlibrary\tlicence\tpeaks\tion_formula\tpeak_formulas")?;
     let mut n = 0;
     for r in rows.iter().flatten() {
         writeln!(w, "{r}")?;

@@ -12,7 +12,8 @@ use std::path::Path;
 
 use massrust_metab::decoy::PROTON;
 use massrust_metab::run::LcmsRun;
-use massrust_metab::structure::{clean_query, Candidates, Instrument, Model};
+use massrust_metab::formula_score::IonType;
+use massrust_metab::structure::{clean_query, rank_query, rescore, Candidates, FragmentTolerance, Instrument, Model, Ranker};
 use massrust_metab::{find_features, FeatureParams};
 use rayon::prelude::*;
 
@@ -57,7 +58,8 @@ fn read_mix(path: &Path) -> std::io::Result<Vec<(String, f64)>> {
 /// candidates, polarity, top-1 probability.
 type Outcome = (Option<usize>, usize, i8, f32);
 /// Per mode: rank, top-1 probability, candidates; and whether the true compound is a candidate.
-type FeatureResult = ([(Option<usize>, f32, usize); 3], bool);
+type FeatureResult = ([(Option<usize>, f32, usize); N_MODES], bool);
+const N_MODES: usize = 4;
 
 fn main() -> std::io::Result<()> {
     let a: Vec<String> = std::env::args().collect();
@@ -67,12 +69,17 @@ fn main() -> std::io::Result<()> {
     let ppm: f64 = a[4].parse().unwrap();
     eprintln!("{} candidates, {} fingerprint bits", cands.len(), model.n_bits);
     let cand_keys: HashSet<String> = (0..cands.len()).map(|i| cands.get(i).inchikey.get(..14).unwrap_or("").to_string()).collect();
-    let weights = cands.prior_weights(&model.prior_weights);
-    let none = vec![0.0; weights.len()];
-    eprintln!("score scale {}, prior weights {:?}", model.score_scale, weights);
+    let full = Ranker::new(&model, &cands, true);
+    let rankers = [
+        Ranker { explained_weight: 0.0, ..Ranker::new(&model, &cands, false) },
+        Ranker::new(&model, &cands, false),
+        full.clone(),
+    ];
+    eprintln!("ranker {full:?}");
     // per mode (fingerprint only, with prior): (rank or None, candidates, polarity, top-1 probability)
-    // mode 2: with prior, only candidates of a mix compound's formula (oracle upper bound for a formula filter)
-    let mut results: [Vec<Outcome>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // modes: fingerprint; + explained share; + prior; the same with only
+    // candidates of a mix compound's formula (oracle upper bound for a formula filter)
+    let mut results: [Vec<Outcome>; N_MODES] = Default::default();
     let formula_of: std::collections::HashMap<String, String> = (0..cands.len())
         .map(|i| {
             let c = cands.get(i);
@@ -97,43 +104,31 @@ fn main() -> std::io::Result<()> {
                     if truth.is_empty() {
                         return None;
                     }
-                    let adduct = if pol > 0 { "[M+H]+" } else { "[M-H]-" };
-                    let mut z = vec![0f32; model.n_bits];
-                    let mut k = 0;
-                    for &si in &x.ms2 {
-                        let s = &run.ms2[si];
-                        let q = clean_query(s.precursor_mz, s.mz.iter().copied().zip(s.intensity.iter().copied()));
-                        if q.is_empty() {
-                            continue;
-                        }
-                        let l = model.logits(s.precursor_mz, &q, adduct, Instrument::Orbitrap, pol);
-                        for (a, b) in z.iter_mut().zip(&l) {
-                            *a += b;
-                        }
-                        k += 1;
-                    }
-                    if k == 0 {
+                    let ion = IonType::protonated(pol as i32);
+                    let spectra: Vec<(f64, Vec<(f32, f32)>)> = x
+                        .ms2
+                        .iter()
+                        .map(|&si| {
+                            let s = &run.ms2[si];
+                            (s.precursor_mz, clean_query(s.precursor_mz, s.mz.iter().copied().zip(s.intensity.iter().copied())))
+                        })
+                        .filter(|s| !s.1.is_empty())
+                        .collect();
+                    if spectra.is_empty() {
                         return None;
                     }
-                    for v in z.iter_mut() {
-                        *v /= k as f32;
-                    }
+                    let base = rank_query(&model, &cands, &spectra, &ion, Instrument::Orbitrap, pol, neutral, ppm, &rankers[2], FragmentTolerance::default());
                     let present = truth.iter().any(|t| cand_keys.contains(*t));
-                    let mut out = [(None, 0f32, 0usize); 3];
+                    let mut out = [(None, 0f32, 0usize); N_MODES];
                     let formulas: HashSet<&str> = truth.iter().filter_map(|t| formula_of.get(*t).map(|s| s.as_str())).collect();
-                    for (m, w) in [&none, &weights, &weights].into_iter().enumerate() {
-                        let mut ranked = cands.rank_with(neutral, ppm, &z, model.score_scale, w);
-                        if m == 2 {
+                    for (m, out) in out.iter_mut().enumerate() {
+                        let mut ranked = base.clone();
+                        if m == 3 {
                             ranked.retain(|r| formulas.contains(cands.get(r.index).formula));
-                            if let Some(top) = ranked.first().map(|r| r.total as f64) {
-                                let sum: f64 = ranked.iter().map(|r| (r.total as f64 - top).exp()).sum();
-                                for r in &mut ranked {
-                                    r.probability = ((r.total as f64 - top).exp() / sum) as f32;
-                                }
-                            }
                         }
+                        rescore(&mut ranked, &cands, &rankers[m.min(2)]);
                         let rank = ranked.iter().position(|r| cands.get(r.index).inchikey.get(..14).is_some_and(|k| truth.iter().any(|t| *t == k)));
-                        out[m] = (rank.map(|r| r + 1), ranked.first().map_or(0.0, |r| r.probability), ranked.len());
+                        *out = (rank.map(|r| r + 1), ranked.first().map_or(0.0, |r| r.probability), ranked.len());
                     }
                     Some((out, present))
                 })
@@ -143,8 +138,8 @@ fn main() -> std::io::Result<()> {
                     n_true_absent += 1;
                     continue;
                 }
-                for m in 0..3 {
-                    results[m].push((out[m].0, out[m].2, pol, out[m].1));
+                for (r, o) in results.iter_mut().zip(out) {
+                    r.push((o.0, o.2, pol, o.1));
                 }
             }
             eprintln!("{name} polarity {pol}: {} features at mix masses with MS2 so far", results[0].len());
@@ -154,7 +149,7 @@ fn main() -> std::io::Result<()> {
     for (m, results) in results.iter().enumerate() {
         println!(
             "\n### {}\n",
-            ["fingerprint only", "fingerprint and prior", "fingerprint and prior, true formula only (oracle)"][m]
+            ["fingerprint only", "fingerprint and explained share", "fingerprint, explained share and prior", "all terms, true formula only (oracle)"][m]
         );
         println!("| polarity | candidates | n | top-1 % | top-5 % | top-10 % | median rank | median candidates | random top-1 % |");
         println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
