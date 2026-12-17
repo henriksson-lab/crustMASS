@@ -88,6 +88,11 @@ pub struct Pls {
     pub classes: Option<Vec<String>>,
     pub residuals: Residuals,
     pub missing: MissingScores,
+    /// The options the model was fitted with (`n_components` as given:
+    /// `None` if selected automatically), for refits such as permutation
+    /// tests. Models saved before this field existed load with defaults.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub options: PlsOptions,
 }
 
 #[derive(Clone)]
@@ -265,6 +270,7 @@ impl Pls {
             s
         });
         m.missing = opts.missing;
+        m.options = opts.clone();
         Ok(m)
     }
 
@@ -343,6 +349,7 @@ impl Pls {
             classes: None,
             residuals,
             missing: MissingScores::default(),
+            options: PlsOptions::default(),
         }
     }
 
@@ -418,6 +425,23 @@ impl Pls {
     /// Cross-validated class predictions (PLS-DA with cross-validation).
     pub fn cv_classes(&self) -> Option<Vec<String>> {
         Some(classify(self.cv_predictions.as_ref()?, self.classes.as_ref()?))
+    }
+
+    /// For PLS-DA, the class of each response column (see
+    /// [`response_classes`]); `None` for regression.
+    pub fn response_classes(&self) -> Option<&[String]> {
+        self.classes.as_deref().map(response_classes)
+    }
+}
+
+/// The class each column of a dummy response stands for: with two classes
+/// the single column is the indicator of the second class, otherwise there
+/// is one column per class.
+pub fn response_classes(classes: &[String]) -> &[String] {
+    if classes.len() == 2 {
+        &classes[1..]
+    } else {
+        classes
     }
 }
 

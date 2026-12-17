@@ -50,11 +50,14 @@
 //! # Ok::<(), chemo::ChemoError>(())
 //! ```
 
+use rayon::prelude::*;
+
 use crate::mat::{dot, Mat};
 use crate::multiblock::concat_raw;
 use crate::opls::{Opls, OplsOptions};
-use crate::pls::dummy_y;
+use crate::pls::{dummy_y, dummy_y_ordered};
 use crate::preprocess::ColumnScaler;
+use crate::validation::{check_groups, permutations, similarity, summarise, PermutationTest};
 use crate::{ChemoError, Result};
 
 /// Weights of the normalised block kernels in the consensus kernel.
@@ -111,6 +114,8 @@ pub struct ConsensusOpls {
     /// Block loadings `X_k't_a / t_a't_a` in the block's scaled units, one
     /// `p_k x components` matrix per block.
     pub block_loadings: Vec<Mat>,
+    /// The options the model was fitted with.
+    pub options: ConsensusOptions,
 }
 
 impl ConsensusOpls {
@@ -118,6 +123,20 @@ impl ConsensusOpls {
     /// (coded as [`Opls::fit_da`]).
     pub fn fit_da<S: AsRef<str>>(blocks: &[Mat], labels: &[S], opts: &ConsensusOptions) -> Result<ConsensusOpls> {
         let (y, classes) = dummy_y(labels)?;
+        let mut m = Self::fit(blocks, &y, opts)?;
+        m.model.classes = Some(classes);
+        Ok(m)
+    }
+
+    /// Consensus OPLS-DA with the classes in the given order (see
+    /// [`crate::pls::dummy_y_ordered`]).
+    pub fn fit_da_ordered<S: AsRef<str>, C: AsRef<str>>(
+        blocks: &[Mat],
+        labels: &[S],
+        classes: &[C],
+        opts: &ConsensusOptions,
+    ) -> Result<ConsensusOpls> {
+        let (y, classes) = dummy_y_ordered(labels, classes)?;
         let mut m = Self::fit(blocks, &y, opts)?;
         m.model.classes = Some(classes);
         Ok(m)
@@ -222,7 +241,17 @@ impl ConsensusOpls {
                 contribution.col_mut(a).iter_mut().for_each(|v| *v /= s);
             }
         }
-        Ok(ConsensusOpls { model, ranges, rv, weights, kernel_norms: norms, lambda, contribution, block_loadings })
+        Ok(ConsensusOpls {
+            model,
+            ranges,
+            rv,
+            weights,
+            kernel_norms: norms,
+            lambda,
+            contribution,
+            block_loadings,
+            options: opts.clone(),
+        })
     }
 
     /// Predicted responses (original units) of new observations, as blocks.
@@ -233,6 +262,40 @@ impl ConsensusOpls {
     /// Predicted classes (consensus OPLS-DA).
     pub fn predict_class(&self, blocks: &[Mat]) -> Result<Vec<String>> {
         self.model.predict_class(&concat_raw(blocks, &self.ranges)?)
+    }
+
+    /// Response permutation test: the whole consensus model is refitted on
+    /// `n_perm` permutations of the rows of `y` (within `groups` if given),
+    /// block weights included, with the model's numbers of components.
+    /// `blocks` and `y` are the training data (for consensus OPLS-DA, the
+    /// dummy response, [`crate::pls::dummy_y_ordered`] with the model's
+    /// classes).
+    pub fn permutation_test(
+        &self,
+        blocks: &[Mat],
+        y: &Mat,
+        groups: Option<&[usize]>,
+        n_perm: usize,
+        seed: u64,
+    ) -> Result<PermutationTest> {
+        let m = &self.model;
+        let q2 = m.q2.ok_or_else(|| ChemoError::Param("a permutation test needs cross-validation for Q2".into()))?;
+        if y.nrows() != m.scores.nrows() || y.ncols() != m.y_weights.nrows() {
+            return Err(ChemoError::Shape("y is not the shape of the training response".into()));
+        }
+        check_groups(groups, y.nrows())?;
+        let mut fixed = self.options.clone();
+        fixed.opls.n_ortho = Some(m.n_ortho());
+        fixed.opls.n_pred = Some(m.n_pred());
+        let res: Result<Vec<(f64, f64, f64)>> = permutations(y.nrows(), n_perm, seed, groups)
+            .par_iter()
+            .map(|idx| {
+                let yp = y.select_rows(idx);
+                let p = ConsensusOpls::fit(blocks, &yp, &fixed)?.model;
+                Ok((p.r2y, p.q2.unwrap(), similarity(y, &yp)))
+            })
+            .collect();
+        Ok(summarise(m.r2y, q2, res?))
     }
 
     /// Predictive and orthogonal scores of new observations, as blocks.

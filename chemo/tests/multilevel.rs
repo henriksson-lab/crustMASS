@@ -3,6 +3,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use chemo::multilevel::{self, paired_differences, paired_differences_by, Subjects};
+use chemo::pls::dummy_y;
 use chemo::stats::Rng;
 use chemo::validation::permutation_test_ep;
 use chemo::{Folds, Mat, Opls, OplsOptions, PlsOptions, Scaling};
@@ -148,6 +149,12 @@ fn multilevel_finds_a_within_subject_effect_that_plain_models_miss() {
     let s0 = Subjects::new(&subject0).unwrap();
     let p0 = multilevel::permutation_test_opls_da(&x0, &cond0, &s0, &opts, 60, 1).unwrap();
     assert!(p0.p_q2 > 0.01, "null p = {}", p0.p_q2);
+    // The same test from the fitted model: within-subject data, labels
+    // exchanged within subjects.
+    let (y, _) = dummy_y(&cond).unwrap();
+    let pm = ml.permutation_test(&s.within(&x).unwrap(), &y, Some(&s.index), 60, 1).unwrap();
+    assert_eq!(pm.perm_q2, p.perm_q2);
+    assert_eq!(pm.q2, p.q2);
 }
 
 #[test]
@@ -159,6 +166,7 @@ fn opls_ep_permutation_test() {
     assert!(m.q2.unwrap() > 0.5);
     let p = permutation_test_ep(&d, &opts, 60, 2).unwrap();
     assert!(p.p_q2 < 0.05 && p.p_r2y < 0.05);
+    assert_eq!(m.permutation_test_ep(&d, 60, 2).unwrap().perm_q2, p.perm_q2);
     assert!(p.similarity.iter().all(|&v| (0.0..=1.0).contains(&v)));
     let (x0, s0, c0) = paired(14, 0.0, 6.0, 8);
     let (d0, _) = paired_differences_by(&x0, &s0, &c0, "before", "after").unwrap();

@@ -118,6 +118,32 @@ are not serializable: a model never holds its training data, only results.
 `tests/serde.rs` checks that every model type round-trips through JSON
 unchanged and predicts identically afterwards.
 
+Models keep the options they were fitted with (`Pca::options`,
+`Pls::options`, `Opls::options`, `ConsensusOpls::options`; component counts
+as given, `None` when selected automatically), so a loaded model can be
+refitted: `Pls::permutation_test`, `Opls::permutation_test` and
+`Opls::permutation_test_ep` take the training data and refit with the
+model's options and component counts, and `ConsensusOpls::permutation_test`
+also refits the block weights, which depend on Y. The free functions in
+`validation` fit the model first and call these. Models saved before the
+field existed load with default options.
+
+For discriminant models `response_classes()` names the class each dummy
+column stands for: with two classes Y is a single indicator of the second
+class.
+
+## R package
+
+`rpkg/` is an R package over the library (extendr; see its `tools/bundle.sh`
+for a self-contained source package). R parses formulas (`y ~ . | subject`
+for multilevel models), data frames and factors; everything else runs here.
+A fitted model is held in R as the serde JSON of the Rust model, so it
+survives `saveRDS` and loads in Rust. It wraps PCA, PLS(-DA), OPLS(-DA),
+OPLS-EP, multilevel models, O2PLS, multiblock PLS and consensus OPLS(-DA),
+with prediction, permutation tests, CV-ANOVA, jack-knife, VIP, S-plot,
+selectivity ratio, sMC and diagnostics. `rpkg/tests/` compares it with ropls
+and checks the interface.
+
 ## Validation against ropls
 
 `tests/ropls.rs` compares every model with R ropls 1.44 on synthetic data

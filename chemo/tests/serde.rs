@@ -57,6 +57,13 @@ fn models_roundtrip() {
     let back = roundtrip(&pls);
     assert_eq!(pls.predict(&xn).unwrap(), back.predict(&xn).unwrap());
     roundtrip(&PlsOptions::default());
+    assert_eq!(back.options.n_components, Some(2));
+    // Models saved before the fit options were stored still load.
+    let mut v: serde_json::Value = serde_json::to_value(&pls).unwrap();
+    v.as_object_mut().unwrap().remove("options").unwrap();
+    let old: Pls = serde_json::from_value(v).unwrap();
+    assert_eq!(old.predict(&xn).unwrap(), pls.predict(&xn).unwrap());
+    assert!(old.options.n_components.is_none());
 
     let opls = Opls::fit(&x, &y, &OplsOptions { n_ortho: Some(1), ..Default::default() }).unwrap();
     let back = roundtrip(&opls);

@@ -31,7 +31,7 @@ pub struct PermutationTest {
     pub intercept_q2: f64,
 }
 
-fn summarise(r2y: f64, q2: f64, perm: Vec<(f64, f64, f64)>) -> PermutationTest {
+pub(crate) fn summarise(r2y: f64, q2: f64, perm: Vec<(f64, f64, f64)>) -> PermutationTest {
     let n = perm.len() as f64;
     let perm_r2y: Vec<f64> = perm.iter().map(|p| p.0).collect();
     let perm_q2: Vec<f64> = perm.iter().map(|p| p.1).collect();
@@ -85,7 +85,7 @@ fn correlation(a: &[f64], b: &[f64]) -> f64 {
 /// Permutation orders, deterministic for a seed. With `groups`, rows are
 /// only exchanged within their group (restricted permutations, for paired
 /// or repeated-measures designs).
-fn permutations(n: usize, n_perm: usize, seed: u64, groups: Option<&[usize]>) -> Vec<Vec<usize>> {
+pub(crate) fn permutations(n: usize, n_perm: usize, seed: u64, groups: Option<&[usize]>) -> Vec<Vec<usize>> {
     let members: Option<Vec<Vec<usize>>> = groups.map(|g| {
         let k = g.iter().max().map_or(0, |m| m + 1);
         let mut m = vec![vec![]; k];
@@ -115,7 +115,7 @@ fn permutations(n: usize, n_perm: usize, seed: u64, groups: Option<&[usize]>) ->
         .collect()
 }
 
-fn check_groups(groups: Option<&[usize]>, n: usize) -> Result<()> {
+pub(crate) fn check_groups(groups: Option<&[usize]>, n: usize) -> Result<()> {
     if groups.is_some_and(|g| g.len() != n) {
         return Err(ChemoError::Shape("one group index per observation is needed".into()));
     }
@@ -145,23 +145,61 @@ pub fn permutation_test_pls_grouped<D: Data>(
     n_perm: usize,
     seed: u64,
 ) -> Result<PermutationTest> {
-    if opts.folds.is_none() {
+    need_cv(&opts.folds)?;
+    let model = Pls::fit(x, y, opts)?;
+    model.permutation_test(x, y, groups, n_perm, seed)
+}
+
+fn need_cv<F>(folds: &Option<F>) -> Result<()> {
+    if folds.is_none() {
         return Err(ChemoError::Param("a permutation test needs cross-validation for Q2".into()));
     }
-    check_groups(groups, y.nrows())?;
-    let model = Pls::fit(x, y, opts)?;
-    let a = model.n_components();
-    let fixed = PlsOptions { n_components: Some(a), ..opts.clone() };
-    let perms = permutations(y.nrows(), n_perm, seed, groups);
-    let res: Result<Vec<(f64, f64, f64)>> = perms
-        .par_iter()
-        .map(|idx| {
-            let yp = y.select_rows(idx);
-            let m = Pls::fit(x, &yp, &fixed)?;
-            Ok((m.r2y_cum[a - 1], m.q2_cum[a - 1], similarity(y, &yp)))
-        })
-        .collect();
-    Ok(summarise(model.r2y_cum[a - 1], model.q2_cum[a - 1], res?))
+    Ok(())
+}
+
+impl Pls {
+    /// Permutation test of this model: refits it with its own options and
+    /// number of components on `n_perm` permutations of the rows of `y`
+    /// (within `groups` if given; see [`permutation_test_pls_grouped`]).
+    /// `x` and `y` must be the training data; for PLS-DA `y` is the dummy
+    /// response ([`crate::pls::dummy_y_ordered`] with the model's classes).
+    /// For a multilevel model give the within-subject matrix and the subject
+    /// index as groups.
+    pub fn permutation_test<D: Data>(
+        &self,
+        x: &D,
+        y: &Mat,
+        groups: Option<&[usize]>,
+        n_perm: usize,
+        seed: u64,
+    ) -> Result<PermutationTest> {
+        need_cv(&self.options.folds)?;
+        check_training(x.nrows(), y, self.scores.nrows(), self.y_weights.nrows())?;
+        check_groups(groups, y.nrows())?;
+        let a = self.n_components();
+        let fixed = PlsOptions { n_components: Some(a), ..self.options.clone() };
+        let perms = permutations(y.nrows(), n_perm, seed, groups);
+        let res: Result<Vec<(f64, f64, f64)>> = perms
+            .par_iter()
+            .map(|idx| {
+                let yp = y.select_rows(idx);
+                let m = Pls::fit_with_scaler(x, &yp, self.x_scaler.clone(), &fixed)?;
+                Ok((m.r2y_cum[a - 1], m.q2_cum[a - 1], similarity(y, &yp)))
+            })
+            .collect();
+        Ok(summarise(self.r2y_cum[a - 1], self.q2_cum[a - 1], res?))
+    }
+}
+
+fn check_training(nx: usize, y: &Mat, n: usize, m: usize) -> Result<()> {
+    if nx != n || y.nrows() != n || y.ncols() != m {
+        return Err(ChemoError::Shape(format!(
+            "the model was fitted to {n} observations and {m} responses; got X with {nx} rows and Y {} x {}",
+            y.nrows(),
+            y.ncols()
+        )));
+    }
+    Ok(())
 }
 
 /// Permutation test for OPLS with the same number of orthogonal components.
@@ -186,26 +224,69 @@ pub fn permutation_test_opls_grouped<D: Data>(
     n_perm: usize,
     seed: u64,
 ) -> Result<PermutationTest> {
-    if opts.folds.is_none() {
-        return Err(ChemoError::Param("a permutation test needs cross-validation for Q2".into()));
-    }
-    check_groups(groups, y.nrows())?;
+    need_cv(&opts.folds)?;
     let model = Opls::fit_multi(x, y, opts)?;
-    let fixed = OplsOptions { n_ortho: Some(model.n_ortho()), n_pred: Some(model.n_pred()), ..opts.clone() };
-    let perms = permutations(y.nrows(), n_perm, seed, groups);
-    let res: Result<Vec<(f64, f64, f64)>> = perms
-        .par_iter()
-        .map(|idx| {
-            let yp = y.select_rows(idx);
-            let m = Opls::fit_multi(x, &yp, &fixed)?;
-            Ok((m.r2y, m.q2.unwrap(), similarity(y, &yp)))
-        })
-        .collect();
-    Ok(summarise(model.r2y, model.q2.unwrap(), res?))
+    model.permutation_test(x, y, groups, n_perm, seed)
+}
+
+impl Opls {
+    /// Permutation test of this model with its own options and numbers of
+    /// components (see [`Pls::permutation_test`]); for OPLS-EP use
+    /// [`Opls::permutation_test_ep`].
+    pub fn permutation_test<D: Data>(
+        &self,
+        x: &D,
+        y: &Mat,
+        groups: Option<&[usize]>,
+        n_perm: usize,
+        seed: u64,
+    ) -> Result<PermutationTest> {
+        need_cv(&self.options.folds)?;
+        check_training(x.nrows(), y, self.scores.nrows(), self.y_weights.nrows())?;
+        check_groups(groups, y.nrows())?;
+        let fixed = OplsOptions { n_ortho: Some(self.n_ortho()), n_pred: Some(self.n_pred()), ..self.options.clone() };
+        let perms = permutations(y.nrows(), n_perm, seed, groups);
+        let res: Result<Vec<(f64, f64, f64)>> = perms
+            .par_iter()
+            .map(|idx| {
+                let yp = y.select_rows(idx);
+                let m = Opls::fit_multi_with_scaler(x, &yp, self.x_scaler.clone(), &fixed)?;
+                Ok((m.r2y, m.q2.unwrap(), similarity(y, &yp)))
+            })
+            .collect();
+        Ok(summarise(self.r2y, q2_of(self)?, res?))
+    }
+
+    /// Sign-flip permutation test of an OPLS-EP model (see
+    /// [`permutation_test_ep`]); `diff` is the training data.
+    pub fn permutation_test_ep(&self, diff: &Mat, n_perm: usize, seed: u64) -> Result<PermutationTest> {
+        need_cv(&self.options.folds)?;
+        check_training(diff.nrows(), &Mat::zeros(diff.nrows(), 1), self.scores.nrows(), self.y_weights.nrows())?;
+        let fixed = OplsOptions { n_ortho: Some(self.n_ortho()), ..self.options.clone() };
+        let n = diff.nrows();
+        let res: Result<Vec<(f64, f64, f64)>> = (0..n_perm)
+            .into_par_iter()
+            .map(|k| {
+                let mut rng = Rng::new(seed.wrapping_add(k as u64).wrapping_mul(0x9e37_79b9));
+                let signs: Vec<f64> = (0..n).map(|_| if rng.uniform() < 0.5 { -1.0 } else { 1.0 }).collect();
+                let mut xp = diff.clone();
+                for j in 0..xp.ncols() {
+                    xp.col_mut(j).iter_mut().zip(&signs).for_each(|(v, s)| *v *= s);
+                }
+                let m = Opls::fit_ep(&xp, &fixed)?;
+                Ok((m.r2y, m.q2.unwrap(), (signs.iter().sum::<f64>() / n as f64).abs()))
+            })
+            .collect();
+        Ok(summarise(self.r2y, q2_of(self)?, res?))
+    }
+}
+
+fn q2_of(m: &Opls) -> Result<f64> {
+    m.q2.ok_or_else(|| ChemoError::Param("the model has no Q2".into()))
 }
 
 /// Mean absolute correlation between original and permuted responses.
-fn similarity(y: &Mat, yp: &Mat) -> f64 {
+pub(crate) fn similarity(y: &Mat, yp: &Mat) -> f64 {
     (0..y.ncols()).map(|k| correlation(y.col(k), yp.col(k)).abs()).sum::<f64>() / y.ncols() as f64
 }
 
@@ -215,26 +296,8 @@ fn similarity(y: &Mat, yp: &Mat) -> f64 {
 /// number of orthogonal components. The similarity of a permutation is
 /// `|mean of the signs|` (1 for no flips).
 pub fn permutation_test_ep(diff: &Mat, opts: &OplsOptions, n_perm: usize, seed: u64) -> Result<PermutationTest> {
-    if opts.folds.is_none() {
-        return Err(ChemoError::Param("a permutation test needs cross-validation for Q2".into()));
-    }
-    let model = Opls::fit_ep(diff, opts)?;
-    let fixed = OplsOptions { n_ortho: Some(model.n_ortho()), ..opts.clone() };
-    let n = diff.nrows();
-    let res: Result<Vec<(f64, f64, f64)>> = (0..n_perm)
-        .into_par_iter()
-        .map(|k| {
-            let mut rng = Rng::new(seed.wrapping_add(k as u64).wrapping_mul(0x9e37_79b9));
-            let signs: Vec<f64> = (0..n).map(|_| if rng.uniform() < 0.5 { -1.0 } else { 1.0 }).collect();
-            let mut xp = diff.clone();
-            for j in 0..xp.ncols() {
-                xp.col_mut(j).iter_mut().zip(&signs).for_each(|(v, s)| *v *= s);
-            }
-            let m = Opls::fit_ep(&xp, &fixed)?;
-            Ok((m.r2y, m.q2.unwrap(), (signs.iter().sum::<f64>() / n as f64).abs()))
-        })
-        .collect();
-    Ok(summarise(model.r2y, model.q2.unwrap(), res?))
+    need_cv(&opts.folds)?;
+    Opls::fit_ep(diff, opts)?.permutation_test_ep(diff, n_perm, seed)
 }
 
 /// CV-ANOVA (Eriksson, Trygg and Wold 2008): an F test of the

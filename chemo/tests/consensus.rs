@@ -165,3 +165,30 @@ fn bad_input_is_rejected() {
     let w = ConsensusOptions { weight: ConsensusWeight::Custom(vec![1.0]), ..o };
     assert!(ConsensusOpls::fit_da(&blocks, &classes, &w).is_err());
 }
+
+#[test]
+fn permutation_test_refits_the_block_weights() {
+    let (blocks, classes, _) = fixture();
+    let opls = OplsOptions { n_ortho: Some(1), folds: Some(Folds::Interleaved(5)), ..Default::default() };
+    let order = ["A", "B"];
+    let (y, _) = chemo::pls::dummy_y_ordered(&classes, &order).unwrap();
+    let m = ConsensusOpls::fit_da_ordered(&blocks, &classes, &order, &ConsensusOptions { opls: opls.clone(), ..Default::default() })
+        .unwrap();
+    assert_eq!(m.model.response_classes().unwrap(), ["B"]);
+    let p = m.permutation_test(&blocks, &y, None, 30, 4).unwrap();
+    assert_eq!(p.perm_q2.len(), 30);
+    assert!(p.p_q2 < 0.05, "p(Q2) = {}", p.p_q2);
+    assert_eq!(p.q2, m.model.q2.unwrap());
+    // With equal weights the block scaling does not depend on Y, and the
+    // test is that of the underlying OPLS model on the concatenated blocks.
+    let eq = ConsensusOpls::fit(&blocks, &y, &ConsensusOptions { opls, weight: ConsensusWeight::Equal, ..Default::default() })
+        .unwrap();
+    let mut x = Mat::empty(20);
+    blocks.iter().for_each(|b| (0..b.ncols()).for_each(|j| x.push_col(b.col(j))));
+    let a = eq.permutation_test(&blocks, &y, None, 10, 9).unwrap();
+    let b = eq.model.permutation_test(&x, &y, None, 10, 9).unwrap();
+    for (u, v) in a.perm_q2.iter().zip(&b.perm_q2) {
+        assert!((u - v).abs() < 1e-10);
+    }
+    assert!(m.permutation_test(&blocks, &Mat::zeros(20, 2), None, 3, 1).is_err());
+}

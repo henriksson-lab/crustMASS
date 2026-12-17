@@ -71,6 +71,10 @@ pub struct Pca {
     pub ss_x: f64,
     pub residuals: Residuals,
     pub missing: MissingScores,
+    /// The options the model was fitted with (`n_components` as given).
+    /// Models saved before this field existed load with defaults.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub options: PcaOptions,
 }
 
 /// Maximum number of components tried by automatic selection.
@@ -162,6 +166,7 @@ impl Pca {
             iterations,
             ss_x,
             missing: opts.missing,
+            options: opts.clone(),
         })
     }
 

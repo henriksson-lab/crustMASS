@@ -224,6 +224,48 @@ fn permutation_tests_and_cv_anova() {
 }
 
 #[test]
+fn permutation_test_of_a_fitted_model() {
+    let (x, y) = latent(36, 15, 2, 0.3, 0.0, 11);
+    let ym = Mat::from_column(&y);
+    // Components selected automatically: the model keeps its options and
+    // the refits use the selected counts.
+    let oo = OplsOptions::default();
+    let m = Opls::fit(&x, &y, &oo).unwrap();
+    assert!(m.options.n_ortho.is_none());
+    let a = m.permutation_test(&x, &ym, None, 20, 3).unwrap();
+    let b = permutation_test_opls(&x, &y, &oo, 20, 3).unwrap();
+    assert_eq!(a.perm_q2, b.perm_q2);
+    assert_eq!((a.r2y, a.q2), (b.r2y, b.q2));
+    let po = PlsOptions::default();
+    let p = Pls::fit(&x, &ym, &po).unwrap();
+    assert_eq!(
+        p.permutation_test(&x, &ym, None, 20, 3).unwrap().perm_r2y,
+        permutation_test_pls(&x, &ym, &po, 20, 3).unwrap().perm_r2y
+    );
+    // Data that is not the training data's shape is refused.
+    assert!(m.permutation_test(&x.select_rows(&(0..20).collect::<Vec<_>>()), &ym, None, 5, 1).is_err());
+    assert!(m.permutation_test(&x, &Mat::zeros(36, 2), None, 5, 1).is_err());
+    // Without cross-validation there is no Q2 to test.
+    let nocv = Opls::fit(&x, &y, &OplsOptions { n_ortho: Some(1), folds: None, ..Default::default() }).unwrap();
+    assert!(nocv.permutation_test(&x, &ym, None, 5, 1).is_err());
+}
+
+#[test]
+fn response_classes_name_the_dummy_columns() {
+    let (x, y) = latent(30, 12, 2, 0.3, 0.0, 13);
+    let labels: Vec<&str> = y.iter().map(|&v| if v > 0.0 { "high" } else { "low" }).collect();
+    let o = OplsOptions { n_ortho: Some(1), ..Default::default() };
+    let m = Opls::fit_da_ordered(&x, &labels, &["low", "high"], &o).unwrap();
+    assert_eq!(m.response_classes().unwrap(), ["high"]);
+    assert_eq!(m.coefficients().ncols(), 1);
+    let (x3, l3) = three_classes(4);
+    let m3 = Pls::fit_da(&x3, &l3, &PlsOptions { n_components: Some(2), ..Default::default() }).unwrap();
+    assert_eq!(m3.response_classes().unwrap(), m3.classes.as_deref().unwrap());
+    assert_eq!(m3.coefficients.ncols(), 3);
+    assert!(Opls::fit(&x, &y, &o).unwrap().response_classes().is_none());
+}
+
+#[test]
 fn discriminant_cv_confusion() {
     let (x, y) = latent(40, 12, 2, 0.3, 0.0, 21);
     let labels: Vec<&str> = y.iter().map(|&v| if v > 0.0 { "case" } else { "control" }).collect();

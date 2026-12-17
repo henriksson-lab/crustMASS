@@ -116,6 +116,12 @@ pub struct Opls {
     pub classes: Option<Vec<String>>,
     pub residuals: Residuals,
     pub missing: MissingScores,
+    /// The options the model was fitted with (for OPLS-EP, as
+    /// [`Opls::fit_ep`] sets them; counts as given, `None` if selected
+    /// automatically), for refits such as permutation tests. Models saved
+    /// before this field existed load with defaults.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub options: OplsOptions,
 }
 
 #[derive(Clone)]
@@ -425,6 +431,7 @@ impl Opls {
             segment_models,
             classes: None,
             missing: opts.missing,
+            options: opts.clone(),
         })
     }
 
@@ -472,6 +479,12 @@ impl Opls {
         let mut m = Self::fit_multi(x, &y, opts)?;
         m.classes = Some(classes);
         Ok(m)
+    }
+
+    /// For OPLS-DA, the class of each response column (see
+    /// [`crate::pls::response_classes`]); `None` for regression.
+    pub fn response_classes(&self) -> Option<&[String]> {
+        self.classes.as_deref().map(crate::pls::response_classes)
     }
 
     pub fn n_pred(&self) -> usize {
