@@ -141,8 +141,9 @@ A fitted model is held in R as the serde JSON of the Rust model, so it
 survives `saveRDS` and loads in Rust. It wraps PCA, PLS(-DA), OPLS(-DA),
 OPLS-EP, multilevel models, O2PLS, multiblock PLS and consensus OPLS(-DA),
 with prediction, permutation tests, CV-ANOVA, jack-knife, VIP, S-plot,
-selectivity ratio, sMC and diagnostics. `rpkg/tests/` compares it with ropls
-and checks the interface.
+selectivity ratio, sMC and diagnostics, and base-graphics plots of the numbers
+the models hold (the T2 ellipse comes from Rust). `rpkg/tests/` compares it
+with ropls and checks the interface.
 
 ## Validation against ropls
 

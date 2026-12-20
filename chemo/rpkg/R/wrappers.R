@@ -15,6 +15,7 @@ rs_mbpls_fit <- function(x, widths, y, weight, opts) .rs("mbpls_fit", x, widths,
 rs_consensus_fit <- function(x, widths, y, labels, classes, opts)
   .rs("consensus_fit", x, widths, y, labels, classes, opts)
 rs_importance <- function(json, x, response, kind) .rs("importance", json, x, response, kind)
+rs_t2_ellipse <- function(json, a, b, alpha) .rs("t2_ellipse", json, a, b, alpha)
 rs_predict <- function(json, x) .rs("predict_model", json, x)
 rs_o2pls_predict_x <- function(json, y) .rs("o2pls_predict_x", json, y)
 rs_within_subjects <- function(x, subjects) .rs("within_subjects", x, subjects)

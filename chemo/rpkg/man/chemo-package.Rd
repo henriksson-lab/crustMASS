@@ -20,6 +20,11 @@ default), \code{\link{permutation_test}}, \code{\link{cv_anova}},
 Variable importance: \code{\link{vip}}, \code{\link{s_plot}},
 \code{\link{selectivity_ratio}} and \code{\link{smc}}.
 
+Plots: \code{\link{plot.chemo_model}} (overview, scores with the T2
+ellipse, loadings, S-plot, VIP, summary, outliers, predictions,
+coefficients, block contributions), and plots of permutation tests and of
+selectivity ratio / sMC.
+
 Missing values (\code{NA}) are allowed in X and handled by NIPALS. Fitted
 models carry their Rust state as JSON (\code{\link{model_to_json}}), so they
 survive \code{saveRDS} and can be read by Rust programs.

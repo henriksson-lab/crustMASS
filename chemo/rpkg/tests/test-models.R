@@ -187,3 +187,27 @@ check("consensus OPLS regression", cr$kind == "consensus" && cr$q2 > 0.5)
 check("SR of a consensus model", nrow(selectivity_ratio(cr)) == 17)
 cb2 <- model_from_json(model_to_json(co))
 check("consensus JSON roundtrip", identical(predict(cb2, cb), predict(co, cb)))
+
+# --- plots (drawn to a null device; checks that every type runs)
+grDevices::pdf(NULL)
+for (model in list(m, da, m3, pl, pm, ml, ep, co, cr, mb))
+  for (type in c("overview", "scores", "loadings", if (model$kind != "pca") "vip", "summary", "diagnostics")) {
+    r <- tryCatch({ plot(model, type); TRUE }, error = function(e) conditionMessage(e))
+    check(paste("plot", type, "of", model$kind), isTRUE(r))
+  }
+check("S-plot", isTRUE(tryCatch({ plot(m, "splot"); TRUE }, error = function(e) FALSE)))
+check("predicted plot", isTRUE(tryCatch({ plot(m, "predicted"); plot(p1, "predicted"); TRUE },
+                                        error = function(e) FALSE)))
+check("coefficient plot", isTRUE(tryCatch({ plot(da, "coefficients"); TRUE }, error = function(e) FALSE)))
+check("contribution plots", isTRUE(tryCatch({ plot(co, "contribution"); plot(mb, "contribution"); TRUE },
+                                            error = function(e) FALSE)))
+check("single-component score plot", isTRUE(tryCatch({ plot(pl, "scores", comp = 1); TRUE },
+                                                    error = function(e) FALSE)))
+check("O2PLS summary plot", isTRUE(tryCatch({ plot(o2, "summary"); TRUE }, error = function(e) FALSE)))
+check("permutation plot", isTRUE(tryCatch({ plot(pt); TRUE }, error = function(e) FALSE)))
+check("importance plots", isTRUE(tryCatch({ plot(sr); plot(sm); TRUE }, error = function(e) FALSE)))
+e <- tryCatch(plot(pm, "splot"), error = function(e) conditionMessage(e))
+check("S-plot of PCA is an error", grepl("OPLS", e))
+e <- tryCatch(plot(da, "predicted"), error = function(e) conditionMessage(e))
+check("predicted plot of DA is an error", is.character(e))
+invisible(grDevices::dev.off())

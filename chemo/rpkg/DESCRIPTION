@@ -13,5 +13,6 @@ Description: R interface to the 'massrust-chemo' Rust library: column
 License: Apache License (== 2.0)
 Encoding: UTF-8
 SystemRequirements: Cargo (Rust's package manager), rustc >= 1.88
+Imports: graphics, grDevices, stats, utils
 Suggests: ropls
 Config/chemo/rust-crate: src/rust

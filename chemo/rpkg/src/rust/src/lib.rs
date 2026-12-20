@@ -913,6 +913,29 @@ fn jackknife(json: &str, what: &str, centre: &str, alpha: f64) -> R<Robj> {
     o.done()
 }
 
+/// Semi-axes of the Hotelling T2 ellipse (level `1 - alpha`) of a score
+/// plot of components `a` and `b` (1-based; for OPLS predictive, then
+/// orthogonal).
+#[extendr]
+fn t2_ellipse(json: &str, a: i32, b: i32, alpha: f64) -> R<Robj> {
+    fn axes<M: LatentModel>(m: &M, a: i32, b: i32, alpha: f64) -> R<Robj> {
+        let v = m.score_variance();
+        let pick = |k: i32| {
+            usize::try_from(k - 1).ok().and_then(|k| v.get(k).copied()).ok_or_else(|| other("no such component"))
+        };
+        let (ra, rb) = chemo::diagnostics::t2_ellipse(pick(a)?, pick(b)?, m.n_obs(), alpha);
+        Ok(vec_out(&[ra, rb]))
+    }
+    match &Saved::parse(json)?.model {
+        Model::Pca(m) => axes(m, a, b, alpha),
+        Model::Pls(m) => axes(m, a, b, alpha),
+        Model::Opls(m) => axes(m, a, b, alpha),
+        Model::MbPls(m) => axes(&m.model, a, b, alpha),
+        Model::Consensus(m) => axes(&m.model, a, b, alpha),
+        Model::O2pls(_) => Err(other("no T2 ellipse for O2PLS")),
+    }
+}
+
 /// Keep Rust panics quiet: extendr turns errors into panics that it
 /// catches and rethrows as R errors with the same message, so the default
 /// hook would print every R-level error twice. Called from `.onLoad`.
@@ -939,6 +962,7 @@ extendr_module! {
     fn mbpls_fit;
     fn consensus_fit;
     fn importance;
+    fn t2_ellipse;
     fn predict_model;
     fn o2pls_predict_x;
     fn within_subjects;

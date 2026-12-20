@@ -503,6 +503,7 @@ importance_table <- function(model, kind, response, x) {
   if (length(model$xnames) == nrow(d) && !anyDuplicated(model$xnames)) rownames(d) <- model$xnames
   names(d)[3] <- stat
   attr(d, "scores") <- name_rows(as.matrix(r$scores), model$obsnames)[, 1]
+  class(d) <- c("chemo_importance", "data.frame")
   d
 }
 
