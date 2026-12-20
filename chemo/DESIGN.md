@@ -14,6 +14,7 @@ so it can be split out later. See ROADMAP.md, workstream D.
 | `sparse` | `CsrMat` (shared CSR storage) implementing `LinOp` and `Data`. |
 | `gpu` | Feature `cuda`: `GpuMat`, a dense (cuBLAS `gemv`) or CSR (cuSPARSE `SpMV`) matrix on the device implementing `LinOp`/`Data`. |
 | `preprocess` | `ColumnScaler` (none, centre, Pareto, UV), log transform, generalised log, row normalisation (total sum, median, unit norm, PQN), imputation, zero-variance detection. |
+| `qc` | QC-based drift and batch correction (robust LOWESS of the QC injections against injection order per feature and batch, or the QC median; multiplicative or additive), batch median correction without QC, QC RSD, D-ratio, missing fraction per group and the 80% rule, blank ratio filter. |
 | `vst` | DESeq2-style variance-stabilising transform for counts: size factors (median ratio, poscounts, total count), per-feature negative binomial dispersion (Cox-Reid adjusted MLE), parametric trend `a0 + a1/mu` (gamma GLM, identity link, iterative outlier exclusion), closed-form VST. Dense and sparse input. |
 | `pca` | NIPALS PCA with missing data, SIMCA-style element-wise cross-validation (Q2 per component; autofit by Q2), projection of new rows. |
 | `pls` | NIPALS PLS (one or more responses) and PLS-DA, W*, coefficients (also for unscaled data), VIP, CV Q2 and CV predictions, autofit. |
@@ -142,8 +143,22 @@ survives `saveRDS` and loads in Rust. It wraps PCA, PLS(-DA), OPLS(-DA),
 OPLS-EP, multilevel models, O2PLS, multiblock PLS and consensus OPLS(-DA),
 with prediction, permutation tests, CV-ANOVA, jack-knife, VIP, S-plot,
 selectivity ratio, sMC and diagnostics, and base-graphics plots of the numbers
-the models hold (the T2 ellipse comes from Rust). `rpkg/tests/` compares it
-with ropls and checks the interface.
+the models hold (the T2 ellipse comes from Rust). It also wraps the QC
+correction and feature filters of `qc`. `rpkg/tests/` compares it with ropls,
+checks the QC correction against the same steps written with `stats::lowess`
+and `approx`, and checks the interface.
+
+## QC correction and the MS pipeline
+
+`qc` holds the generic steps between a feature table and a model: drift and
+batch correction from pooled QC injections, QC RSD and D-ratio, the
+missing-value and blank filters. They take a matrix, an injection order, masks
+and labels, so chemo stays free of the MS crates; metab and dia hand over a
+sample x feature table with a sample sheet (injection order, sample type,
+batch, group). Our LOWESS agrees with R's `stats::lowess` (`delta = 0`) to
+1e-12, ties and outliers included (`tests/data/lowess.json`, from
+`tests/reference/gen_qc.R`). The trend is interpolated linearly between QC
+injections and held constant outside them rather than extrapolated.
 
 ## Validation against ropls
 

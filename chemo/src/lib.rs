@@ -1,7 +1,9 @@
 //! Multivariate statistics for any numeric matrix (SIMCA-like).
 //!
 //! - Preprocessing ([`preprocess`]): scaling, transforms, row normalisation,
-//!   imputation; DESeq2-style variance stabilisation for counts ([`vst`]).
+//!   imputation; DESeq2-style variance stabilisation for counts ([`vst`]);
+//!   QC-based drift and batch correction, QC metrics and missing-value and
+//!   blank filters ([`qc`]).
 //! - Models: [`Pca`], [`Pls`] (PLS-DA), [`Opls`] (OPLS-DA), [`O2pls`],
 //!   multiblock and hierarchical models ([`multiblock`]) and batch evolution
 //!   models ([`batch`]), all with cross-validation; multilevel models and
@@ -194,6 +196,7 @@ pub mod opls;
 pub mod pca;
 pub mod pls;
 pub mod preprocess;
+pub mod qc;
 pub mod sparse;
 pub mod stats;
 pub mod validation;

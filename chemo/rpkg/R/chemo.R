@@ -5,6 +5,9 @@
 # ---------------------------------------------------------------------------
 # Input helpers
 
+# base R has this from 4.4.0 on
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
 as_x <- function(x, what = "x") {
   if (is.data.frame(x)) {
     ok <- vapply(x, function(v) is.numeric(v) || is.logical(v), logical(1))

@@ -34,3 +34,10 @@ rs_quiet_panics <- function() .rs("quiet_panics")
 .onLoad <- function(libname, pkgname) {
   if (!identical(Sys.getenv("CHEMO_RUST_PANICS"), "1")) rs_quiet_panics()
 }
+rs_qc_correct <- function(x, order, qc, batch, trend, span, iterations, mode, min_qc)
+  .rs("qc_correct", x, order, qc, batch, trend, span, iterations, mode, min_qc)
+rs_batch_median_correct <- function(x, batch, reference, mode)
+  .rs("batch_median_correct", x, batch, reference, mode)
+rs_qc_metric <- function(x, kind, a, b) .rs("qc_metric", x, kind, a, b)
+rs_missing_fraction <- function(x, groups, zero_is_missing)
+  .rs("missing_fraction", x, groups, zero_is_missing)

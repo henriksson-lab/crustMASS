@@ -25,6 +25,10 @@ ellipse, loadings, S-plot, VIP, summary, outliers, predictions,
 coefficients, block contributions), and plots of permutation tests and of
 selectivity ratio / sMC.
 
+QC and filters: \code{\link{qc_correct}} (LOWESS drift and batch
+correction from pooled QC injections), \code{\link{batch_correct}}, QC RSD,
+D-ratio, missing-value and blank filters.
+
 Missing values (\code{NA}) are allowed in X and handled by NIPALS. Fitted
 models carry their Rust state as JSON (\code{\link{model_to_json}}), so they
 survive \code{saveRDS} and can be read by Rust programs.

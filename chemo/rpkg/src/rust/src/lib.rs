@@ -950,6 +950,119 @@ fn chemo_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+// ---------------------------------------------------------------------------
+// QC correction and feature filters
+
+/// Logical masks arrive from R as integers (0/1, no NA).
+fn mask_in(m: &[i32], n: usize, what: &str) -> R<Vec<bool>> {
+    if m.len() != n {
+        return Err(other(format!("{what}: one value per row is needed")));
+    }
+    Ok(m.iter().map(|&v| v != 0).collect())
+}
+
+/// Integer labels from R (factor codes, at least 1).
+fn labels_in(l: &[i32]) -> R<Vec<usize>> {
+    l.iter().map(|&v| usize::try_from(v).map_err(|_| other("labels must not be NA"))).collect()
+}
+
+fn correction_in(mode: &str) -> R<chemo::qc::Correction> {
+    match mode {
+        "multiplicative" => Ok(chemo::qc::Correction::Multiplicative),
+        "additive" => Ok(chemo::qc::Correction::Additive),
+        _ => Err(other(format!("unknown correction {mode:?}"))),
+    }
+}
+
+/// QC-based drift and batch correction. `batch` is empty for one batch.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+fn qc_correct(
+    x: Robj,
+    order: Vec<f64>,
+    qc: Vec<i32>,
+    batch: Vec<i32>,
+    trend: &str,
+    span: f64,
+    iterations: i32,
+    mode: &str,
+    min_qc: i32,
+) -> R<Robj> {
+    use chemo::qc::{QcOptions, Trend, TrendFit};
+    let x = mat_in(x)?;
+    let qc = mask_in(&qc, x.nrows(), "QC mask")?;
+    let batch = if batch.is_empty() { None } else { Some(labels_in(&batch)?) };
+    let trend = match trend {
+        "lowess" => Trend::Lowess {
+            span,
+            iterations: usize::try_from(iterations).map_err(|_| other("iterations must be non-negative"))?,
+        },
+        "median" => Trend::Median,
+        _ => return Err(other(format!("unknown trend {trend:?}"))),
+    };
+    let opts = QcOptions {
+        trend,
+        correction: correction_in(mode)?,
+        min_qc: usize::try_from(min_qc).map_err(|_| other("min_qc must be non-negative"))?,
+    };
+    let c = chemo::qc::qc_correct(&x, &order, &qc, batch.as_deref(), &opts).map_err(err)?;
+    // fits as a batches x features character matrix, column-major
+    let p = x.ncols();
+    let nb = c.batches.len();
+    let fits: Vec<String> = (0..p * nb)
+        .map(|k| {
+            match c.fits[k % nb][k / nb] {
+                TrendFit::Lowess => "lowess",
+                TrendFit::Median => "median",
+                TrendFit::None => "none",
+            }
+            .to_string()
+        })
+        .collect();
+    let mut o = Out::default();
+    o.put("corrected", mat_out(&c.corrected))
+        .put("trend", mat_out(&c.trend))
+        .put("reference", vec_out(&c.reference))
+        .put("batches", usize_out(&c.batches))
+        .put("fits", fits);
+    o.done()
+}
+
+/// Batch median correction without QC samples; `reference` empty = all rows.
+#[extendr]
+fn batch_median_correct(x: Robj, batch: Vec<i32>, reference: Vec<i32>, mode: &str) -> R<Robj> {
+    let x = mat_in(x)?;
+    let r = if reference.is_empty() { None } else { Some(mask_in(&reference, x.nrows(), "reference mask")?) };
+    let m = chemo::qc::batch_median_correct(&x, &labels_in(&batch)?, r.as_deref(), correction_in(mode)?).map_err(err)?;
+    Ok(mat_out(&m))
+}
+
+/// Per-feature QC metrics: "rsd" (over `a`), "d_ratio" (QC `a`, samples
+/// `b`) and "blank_ratio" (blanks `a`, samples `b`).
+#[extendr]
+fn qc_metric(x: Robj, kind: &str, a: Vec<i32>, b: Vec<i32>) -> R<Robj> {
+    let x = mat_in(x)?;
+    let n = x.nrows();
+    let v = match kind {
+        "rsd" => chemo::qc::rsd(&x, &mask_in(&a, n, "row mask")?),
+        "d_ratio" => chemo::qc::d_ratio(&x, &mask_in(&a, n, "QC mask")?, &mask_in(&b, n, "sample mask")?),
+        "blank_ratio" => chemo::qc::blank_ratio(&x, &mask_in(&a, n, "blank mask")?, &mask_in(&b, n, "sample mask")?),
+        _ => return Err(other(format!("unknown metric {kind:?}"))),
+    }
+    .map_err(err)?;
+    Ok(vec_out(&v))
+}
+
+/// Fraction missing per feature and group (features x groups, groups in
+/// order of first appearance, returned as their codes).
+#[extendr]
+fn missing_fraction(x: Robj, groups: Vec<i32>, zero_is_missing: bool) -> R<Robj> {
+    let (f, levels) = chemo::qc::missing_fraction(&mat_in(x)?, &labels_in(&groups)?, zero_is_missing).map_err(err)?;
+    let mut o = Out::default();
+    o.put("fraction", mat_out(&f)).put("groups", usize_out(&levels));
+    o.done()
+}
+
 extendr_module! {
     mod chemo;
     fn describe;
@@ -971,6 +1084,10 @@ extendr_module! {
     fn multilevel_permutation_test;
     fn ep_permutation_test;
     fn jackknife;
+    fn qc_correct;
+    fn batch_median_correct;
+    fn qc_metric;
+    fn missing_fraction;
     fn chemo_version;
     fn quiet_panics;
 }
